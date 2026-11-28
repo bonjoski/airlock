@@ -37,6 +37,7 @@ type DNSServer struct {
 	logger              audit.Logger
 	promptHandler       PromptHandler
 	configPath          string
+	canaryMatcher       CanaryMatcher
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	wg                  sync.WaitGroup
@@ -60,6 +61,7 @@ type DNSOptions struct {
 	Logger                  audit.Logger
 	PromptHandler           PromptHandler
 	ConfigPath              string
+	CanaryMatcher           CanaryMatcher
 }
 
 // NewDNSServerWithOptions creates a DNS forwarder with advanced options.
@@ -102,6 +104,7 @@ func NewDNSServerWithOptions(opts DNSOptions) (*DNSServer, error) {
 		logger:              opts.Logger,
 		promptHandler:       opts.PromptHandler,
 		configPath:          opts.ConfigPath,
+		canaryMatcher:       opts.CanaryMatcher,
 		ctx:                 ctx,
 		cancel:              cancel,
 	}
@@ -196,6 +199,25 @@ func (s *DNSServer) handleQuery(query []byte, remoteAddr net.Addr) {
 	qtypeStr := "A"
 	if qtype == 28 {
 		qtypeStr = "AAAA"
+	}
+
+	// Canary Tripwire Scan on DNS QNAME labels (RFC-2026-11-27-69):
+	// Defeats <canary>.attacker.com DNS tunneling without ever logging the raw canary token.
+	if s.canaryMatcher != nil {
+		if matched, detail := matchCanaryWithDetail(s.canaryMatcher, []byte(domain)); matched {
+			_ = s.logger.LogDNS(audit.DNSRecord{
+				Domain:    "<redacted-canary-qname>",
+				QueryType: qtypeStr,
+				Action:    "DENY",
+				Reason:    "canary_exfiltration_detected",
+			})
+			_ = s.logger.LogSecurity(audit.SecurityRecord{
+				Category: "CANARY_TRIPWIRE_TRIGGERED",
+				Details:  formatCanaryAuditDetails("dns_query", detail),
+			})
+			s.sendNXDomain(query, header.ID, qnameLen, remoteAddr)
+			return
+		}
 	}
 
 	// Policy Check: Verify queried domain against allowed whitelist

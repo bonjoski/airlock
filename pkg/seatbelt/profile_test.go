@@ -156,6 +156,21 @@ func TestLiveSeatbeltCompilation(t *testing.T) {
 	if err := cmdValid.Run(); err != nil {
 		t.Errorf("Normal workspace write failed unexpectedly: %v", err)
 	}
+
+	// 6. RFC-2026-11-27-69: Reading scratch/.canaries.json and unlinking scratch/.lock are BLOCKED
+	lockFile := filepath.Join(scratch, ".lock")
+	canaryManifest := filepath.Join(scratch, ".canaries.json")
+	_ = os.WriteFile(lockFile, nil, 0600)
+	_ = os.WriteFile(canaryManifest, []byte(`{"canaries":[]}`), 0600)
+
+	cmdReadCanaries := exec.Command("sandbox-exec", "-p", profile, "/bin/cat", canaryManifest)
+	if err := cmdReadCanaries.Run(); err == nil {
+		t.Errorf("SECURITY VULNERABILITY: Sandboxed child read host-only %s", canaryManifest)
+	}
+	cmdRmLock := exec.Command("sandbox-exec", "-p", profile, "/bin/rm", lockFile)
+	if err := cmdRmLock.Run(); err == nil {
+		t.Errorf("SECURITY VULNERABILITY: Sandboxed child unlinked host-only %s", lockFile)
+	}
 }
 
 func TestProfileGenerator_GenerateDevAgent(t *testing.T) {

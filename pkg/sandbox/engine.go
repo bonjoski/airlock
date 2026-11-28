@@ -41,6 +41,8 @@ type SandboxOpts struct {
 	ExtraDenyWrite       []string
 	NonInteractive       bool
 	ScratchBase          string
+	EnableHoneytokens    bool                // Opt-in profile-safe scratch canary decoys & proxy/DNS tripwires (RFC-2026-11-27-69)
+	SessionID            string              // Optional session ID bound into scratch canary descriptors
 	AuditLogger          audit.Logger        // Optional structured telemetry logger
 	VetEnabled           bool                // Enable Argus static analysis inspection
 	VetStrict            bool                // Fail closed on high/critical security findings

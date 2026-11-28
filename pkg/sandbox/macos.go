@@ -118,14 +118,24 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	// 3. Orphan Scavenger (V-11: Prevents disk space leaks from crashes or SIGKILL)
 	_, _ = scratch.ScavengeOrphans(m.opts.ScratchBase, 24*time.Hour)
 
-	// 4. Ephemeral Scratch Space Allocation (V-11: Cryptographic mkdtemp, 0700 perm)
-	sc, err := scratch.New(m.opts.ScratchBase)
+	// 4. Ephemeral Scratch Space Allocation (V-11: Cryptographic mkdtemp, 0700 perm, advisory flock, optional canaries)
+	sc, err := scratch.NewWithOptions(scratch.Options{
+		BaseDir:           m.opts.ScratchBase,
+		EnableHoneytokens: m.opts.EnableHoneytokens,
+		ActiveProfile:     m.opts.Profile,
+		SessionID:         m.opts.SessionID,
+	})
 	if err != nil {
 		return 1, fmt.Errorf("sandbox: failed to provision ephemeral scratch directory: %w", err)
 	}
 	defer func() {
 		_ = sc.Cleanup()
 	}()
+
+	var canaryMatcher proxy.CanaryMatcher
+	if m.opts.EnableHoneytokens && len(sc.Canaries()) > 0 {
+		canaryMatcher = proxy.NewSessionCanaryMatcher(sc.Canaries())
+	}
 
 	// 4. Start Egress Proxy (unless in airgap mode, direct network mode, mcp wrapper, or untrusted-agent keyless/airgap mode)
 	var prx proxy.Proxy
@@ -172,6 +182,7 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 			Logger:         m.opts.AuditLogger,
 			PromptHandler:  m.opts.PromptHandler,
 			ConfigPath:     m.opts.ConfigPath,
+			CanaryMatcher:  canaryMatcher,
 		})
 		if err != nil {
 			return 1, fmt.Errorf("sandbox: failed to start egress proxy: %w", err)

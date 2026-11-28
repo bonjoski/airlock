@@ -211,6 +211,7 @@ Every primary developer use case is documented with copy-pasteable commands and 
 | **Custom Declarative Sandbox Profiles** | Compile custom cross-platform Seatbelt/Landlock YAML profiles:<br/>`airlock profile create corporate-build --template standard-dev` | [Guide](docs/use-cases/05-custom-sandbox-profiles.md) |
 | **Calm Confinement Explanations (`--why`)** | Inspect why a host credential or worktree path was blocked with progressive disclosure:<br/>`airlock explain ssh --why` | [CLI Contract](#calm-sandbox-denials--progressive-disclosure---why) |
 | **Zero-Secret Opaque Leases & `BLPR-v1` Receipts (MCP)** | Redeem Locksmith opaque `secret_leases` inside `airlock_exec`, fail closed (`exit_code: 40`) on stdout leaks, and emit signed `BLPR-v1` DSSE receipts | [Recipe](#opaque-secret-leases--blpr-v1-provenance-receipts-ub-mcp-v1) |
+| **Scratch Liveness Guards & Honeytoken Tripwires** | Preserve long-lived $N=8$ subagent workspaces with `flock`/`LockFileEx` liveness guards and detect exfiltration via opt-in profile-safe virtual `$HOME` decoys:<br/>`airlock run --profile untrusted-agent --honeytokens -- <cmd>` | [Guide](docs/use-cases/08-scratch-liveness-and-honeytoken-tripwires.md) |
 
 ### Opaque Secret Leases & `BLPR-v1` Provenance Receipts (`UB-MCP-v1`)
 

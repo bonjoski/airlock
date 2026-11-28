@@ -183,6 +183,18 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
 (deny file-write* file-link
   (subpath (string-append workspace-root "/.git"))
   (subpath "{{.WorkspaceRoot}}/.git"))
+;; Protect host-only scratch liveness lock and canary manifest from child read/tampering (RFC-2026-11-27-69)
+(deny file-write* file-link
+  (literal scratch-dir)
+  (literal "{{.ScratchDir}}")
+  (literal "/System/Volumes/Data{{.ScratchDir}}"))
+(deny file-read* file-write* file-link
+  (literal (string-append scratch-dir "/.lock"))
+  (literal (string-append scratch-dir "/.canaries.json"))
+  (literal "{{.ScratchDir}}/.lock")
+  (literal "{{.ScratchDir}}/.canaries.json")
+  (literal "/System/Volumes/Data{{.ScratchDir}}/.lock")
+  (literal "/System/Volumes/Data{{.ScratchDir}}/.canaries.json"))
 {{range .ExtraDenyWrite}}
 (deny file-write* file-link (subpath "{{.}}"))
 {{end}}

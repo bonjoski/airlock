@@ -121,7 +121,8 @@ Flags:
   --vetpkg <path>       Path to external vetpkg / argus binary analyzer
   --non-interactive     Headless non-interactive pipe execution (for autonomous agent loops)
   --workspace <path>    Override the detected workspace root directory
-  --scratch-base <dir>  Base directory for ephemeral scratch space allocation`)
+  --scratch-base <dir>  Base directory for ephemeral scratch space allocation
+  --honeytokens         Plant profile-safe opt-in canary decoys in virtual HOME with proxy/DNS tripwires`)
 }
 
 func handleInit(args []string) {
@@ -216,10 +217,11 @@ func handleRun(args []string) {
 		vetEnabled     bool
 		vetStrict      bool
 		vetTool        string
-		nonInteractive bool
-		workspace      string
-		scratchBase    string
-		profileName    string
+		nonInteractive    bool
+		workspace         string
+		scratchBase       string
+		enableHoneytokens bool
+		profileName       string
 		microvm        bool
 		leaseSecrets   string
 		sessionTicket  string
@@ -249,6 +251,7 @@ func handleRun(args []string) {
 	fs.BoolVar(&nonInteractive, "non-interactive", false, "Force headless non-interactive pipe")
 	fs.StringVar(&workspace, "workspace", "", "Override workspace root")
 	fs.StringVar(&scratchBase, "scratch-base", "", "Scratch directory base")
+	fs.BoolVar(&enableHoneytokens, "honeytokens", false, "Plant profile-safe opt-in canary decoys in virtual HOME with proxy/DNS tripwires")
 
 	// Split flags from command at "--" if present
 	cmdIndex := -1
@@ -541,6 +544,8 @@ func handleRun(args []string) {
 		ExtraDenyWrite:       extraDenyWrite,
 		NonInteractive:       nonInteractive,
 		ScratchBase:          scratchBase,
+		EnableHoneytokens:    enableHoneytokens,
+		SessionID:            os.Getenv("FABRIAL_SESSION_ID"),
 		AuditLogger:          effectiveLogger,
 		VetEnabled:           vetEnabled,
 		VetStrict:            vetStrict,

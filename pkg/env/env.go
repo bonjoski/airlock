@@ -163,8 +163,8 @@ func (s *DefaultSanitizer) Sanitize(hostEnv []string) []string {
 		val := entry[idx+1:]
 		keyUpper := strings.ToUpper(key)
 
-		// Never inherit untrusted nesting sentinel from caller environment (AIR-03)
-		if keyUpper == "__AIRLOCK_ACTIVE" {
+		// Never inherit untrusted nesting sentinel or host-only canary manifest path from caller environment (AIR-03 / RFC-2026-11-27-69)
+		if keyUpper == "__AIRLOCK_ACTIVE" || keyUpper == "AIRLOCK_CANARY_MANIFEST" {
 			continue
 		}
 

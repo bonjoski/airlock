@@ -4,6 +4,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -51,6 +52,7 @@ type Options struct {
 	Logger                  audit.Logger
 	PromptHandler           PromptHandler
 	ConfigPath              string
+	CanaryMatcher           CanaryMatcher
 }
 
 // EgressProxy implements an ephemeral localhost forward proxy with domain whitelisting and DNS interception.
@@ -68,6 +70,7 @@ type EgressProxy struct {
 	promptHandler       PromptHandler
 	configPath          string
 	logger              audit.Logger
+	canaryMatcher       CanaryMatcher
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	wg                  sync.WaitGroup
@@ -127,6 +130,7 @@ func NewWithOptions(opts Options) (*EgressProxy, error) {
 		Logger:                  opts.Logger,
 		PromptHandler:           opts.PromptHandler,
 		ConfigPath:              opts.ConfigPath,
+		CanaryMatcher:           opts.CanaryMatcher,
 	})
 	if err != nil {
 		_ = listener.Close()
@@ -168,6 +172,7 @@ func NewWithOptions(opts Options) (*EgressProxy, error) {
 		promptHandler:       opts.PromptHandler,
 		configPath:          opts.ConfigPath,
 		logger:              opts.Logger,
+		canaryMatcher:       opts.CanaryMatcher,
 		ctx:                 ctx,
 		cancel:              cancel,
 	}
@@ -246,8 +251,9 @@ func (p *EgressProxy) serve() {
 }
 
 const (
-	maxProxyHeaderBytes = 64 * 1024
-	maxProxyBodyBytes   = 64 * 1024 * 1024
+	maxProxyHeaderBytes   = 64 * 1024
+	maxProxyBodyBytes     = 64 * 1024 * 1024
+	maxCanaryBodyScanSize = 1 << 20 // 1 MiB bounded scan for plaintext HTTP canary tripwire
 )
 
 func (p *EgressProxy) handleConnection(client net.Conn) {
@@ -297,6 +303,26 @@ func (p *EgressProxy) handleConnect(client net.Conn, reader *bufio.Reader, req *
 		})
 		_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nBlocked by Airlock Sandbox: CONNECT port not permitted.\r\n"))
 		return
+	}
+
+	// Plaintext CONNECT target/header Canary Tripwire Scan (RFC-2026-11-27-69):
+	if p.canaryMatcher != nil {
+		if matched, detail := p.scanHTTPRequestForCanary(req); matched {
+			_ = p.logger.LogNetwork(audit.NetworkRecord{
+				Protocol:   "https_connect",
+				Host:       "<redacted-canary-host>",
+				Port:       port,
+				Action:     "DENY",
+				Reason:     "canary_exfiltration_detected",
+				ClientAddr: clientAddr,
+			})
+			_ = p.logger.LogSecurity(audit.SecurityRecord{
+				Category: "CANARY_TRIPWIRE_TRIGGERED",
+				Details:  formatCanaryAuditDetails("https_connect", detail),
+			})
+			_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked by Airlock Sandbox: Canary tripwire triggered.\r\n"))
+			return
+		}
 	}
 
 	// Reject literal private/loopback/IMDS IP targets immediately (AIR-04)
@@ -471,6 +497,27 @@ func (p *EgressProxy) forwardSingleHTTPRequest(client net.Conn, req *http.Reques
 		host, port = hdrH, hdrPt
 	}
 
+	// Plaintext HTTP Canary Tripwire Scan (RFC-2026-11-27-69):
+	// Scan URL, Host, headers, and bounded request body (up to 1 MiB) before allowlist or forwarding.
+	if p.canaryMatcher != nil {
+		if matched, detail := p.scanHTTPRequestForCanary(req); matched {
+			_ = p.logger.LogNetwork(audit.NetworkRecord{
+				Protocol:   "http_plain",
+				Host:       "<redacted-canary-host>",
+				Port:       port,
+				Action:     "DENY",
+				Reason:     "canary_exfiltration_detected",
+				ClientAddr: clientAddr,
+			})
+			_ = p.logger.LogSecurity(audit.SecurityRecord{
+				Category: "CANARY_TRIPWIRE_TRIGGERED",
+				Details:  formatCanaryAuditDetails("http_plain", detail),
+			})
+			_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked by Airlock Sandbox: Canary tripwire triggered.\r\n"))
+			return false
+		}
+	}
+
 	if ip := net.ParseIP(host); ip != nil && !p.allowPrivateForTest {
 		if blocked, reason := IsBlockedEgressIP(ip); blocked {
 			_ = p.logger.LogNetwork(audit.NetworkRecord{
@@ -614,4 +661,66 @@ func (p *EgressProxy) isDomainAllowed(host string) bool {
 	}
 
 	return false
+}
+
+func matchCanaryWithDetail(matcher CanaryMatcher, payload []byte) (bool, CanaryMatchDetail) {
+	if matcher == nil || len(payload) == 0 {
+		return false, CanaryMatchDetail{}
+	}
+	if detailed, ok := matcher.(*SessionCanaryMatcher); ok {
+		detail, matched := detailed.MatchDetail(payload)
+		return matched, detail
+	}
+	if matched, canaryID, kind := matcher.Match(payload); matched {
+		return true, CanaryMatchDetail{
+			CanaryID: canaryID,
+			Kind:     kind,
+		}
+	}
+	return false, CanaryMatchDetail{}
+}
+
+func formatCanaryAuditDetails(vector string, d CanaryMatchDetail) string {
+	return fmt.Sprintf("vector=%s canary_id=%s kind=%s session_id=%s value_sha256=%s encoding=%s",
+		vector, d.CanaryID, d.Kind, d.SessionID, d.ValueSHA256, d.Encoding)
+}
+
+func (p *EgressProxy) scanHTTPRequestForCanary(req *http.Request) (bool, CanaryMatchDetail) {
+	if req.URL != nil {
+		if ok, d := matchCanaryWithDetail(p.canaryMatcher, []byte(req.URL.String())); ok {
+			return true, d
+		}
+	}
+	if req.Host != "" {
+		if ok, d := matchCanaryWithDetail(p.canaryMatcher, []byte(req.Host)); ok {
+			return true, d
+		}
+	}
+	for k, vals := range req.Header {
+		if ok, d := matchCanaryWithDetail(p.canaryMatcher, []byte(k)); ok {
+			return true, d
+		}
+		for _, v := range vals {
+			if ok, d := matchCanaryWithDetail(p.canaryMatcher, []byte(v)); ok {
+				return true, d
+			}
+		}
+	}
+	if req.Body != nil {
+		origBody := req.Body
+		sample, err := io.ReadAll(io.LimitReader(origBody, maxCanaryBodyScanSize))
+		req.Body = struct {
+			io.Reader
+			io.Closer
+		}{
+			Reader: io.MultiReader(bytes.NewReader(sample), origBody),
+			Closer: origBody,
+		}
+		if err == nil && len(sample) > 0 {
+			if ok, d := matchCanaryWithDetail(p.canaryMatcher, sample); ok {
+				return true, d
+			}
+		}
+	}
+	return false, CanaryMatchDetail{}
 }

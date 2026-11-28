@@ -145,14 +145,24 @@ func (w *WindowsEngine) Execute(ctx context.Context, cmdArgs []string) (int, err
 	// 3. Orphan Scavenger (V-11)
 	_, _ = scratch.ScavengeOrphans(w.opts.ScratchBase, 24*time.Hour)
 
-	// 4. Ephemeral Scratch Space Allocation (V-11)
-	sc, err := scratch.New(w.opts.ScratchBase)
+	// 4. Ephemeral Scratch Space Allocation (V-11: LockFileEx advisory liveness, optional canaries)
+	sc, err := scratch.NewWithOptions(scratch.Options{
+		BaseDir:           w.opts.ScratchBase,
+		EnableHoneytokens: w.opts.EnableHoneytokens,
+		ActiveProfile:     w.opts.Profile,
+		SessionID:         w.opts.SessionID,
+	})
 	if err != nil {
 		return 1, fmt.Errorf("sandbox: failed to provision ephemeral scratch directory: %w", err)
 	}
 	defer func() {
 		_ = sc.Cleanup()
 	}()
+
+	var canaryMatcher proxy.CanaryMatcher
+	if w.opts.EnableHoneytokens && len(sc.Canaries()) > 0 {
+		canaryMatcher = proxy.NewSessionCanaryMatcher(sc.Canaries())
+	}
 
 	// 5. Start Egress Proxy (unless in airgap mode or direct network mode)
 	var prx proxy.Proxy
@@ -162,6 +172,7 @@ func (w *WindowsEngine) Execute(ctx context.Context, cmdArgs []string) (int, err
 			Logger:         w.opts.AuditLogger,
 			PromptHandler:  w.opts.PromptHandler,
 			ConfigPath:     w.opts.ConfigPath,
+			CanaryMatcher:  canaryMatcher,
 		})
 		if err != nil {
 			return 1, fmt.Errorf("sandbox: failed to start egress proxy: %w", err)

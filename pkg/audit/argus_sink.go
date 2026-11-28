@@ -218,12 +218,16 @@ func (l *ArgusStreamLogger) LogDNS(record DNSRecord) error {
 
 // LogSecurity emits a security violation event (triggers Argus Killswitch if CRITICAL).
 func (l *ArgusStreamLogger) LogSecurity(record SecurityRecord) error {
+	eventType := "security.violation"
+	if record.Category == "CANARY_TRIPWIRE_TRIGGERED" {
+		eventType = "CANARY_TRIPWIRE_TRIGGERED"
+	}
 	l.enqueue(map[string]any{
 		"trace_id":   randTraceID(),
 		"span_id":    randSpanID(),
 		"timestamp":  time.Now(),
 		"source":     "airlock",
-		"event_type": "security.violation",
+		"event_type": eventType,
 		"severity":   "CRITICAL",
 		"target_pid": os.Getpid(),
 		"details": map[string]any{
