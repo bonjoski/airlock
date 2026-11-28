@@ -39,6 +39,7 @@ type SandboxOpts struct {
 	ExtraAllowWrite      []string
 	ExtraDenyRead        []string
 	ExtraDenyWrite       []string
+	StrictHome           bool // Flip macOS Seatbelt $HOME from denylist to default-deny allowlist (RFC-2026-11-28-72)
 	NonInteractive       bool
 	ScratchBase          string
 	EnableHoneytokens    bool                // Opt-in profile-safe scratch canary decoys & proxy/DNS tripwires (RFC-2026-11-27-69)

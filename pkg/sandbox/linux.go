@@ -332,7 +332,7 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		args = append(args, "--seccomp", "3")
 	}
 
-	// Host credential masking across all profiles (AIR-05)
+	// Host credential masking across all profiles (AIR-05 / RFC-2026-11-28-72)
 	if userHome != "" {
 		hostSecretPaths := []string{
 			filepath.Join(userHome, ".ssh"),
@@ -341,11 +341,37 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 			filepath.Join(userHome, ".kube"),
 			filepath.Join(userHome, ".docker"),
 			filepath.Join(userHome, ".fabrial"),
+			filepath.Join(userHome, ".locksmith"),
 			filepath.Join(userHome, ".npmrc"),
 			filepath.Join(userHome, ".pypirc"),
 			filepath.Join(userHome, ".netrc"),
+			filepath.Join(userHome, ".git-credentials"),
+			filepath.Join(userHome, ".azure"),
+			filepath.Join(userHome, ".terraform.d"),
+			filepath.Join(userHome, ".vault-token"),
+			filepath.Join(userHome, ".oci"),
+			filepath.Join(userHome, ".pgpass"),
+			filepath.Join(userHome, ".my.cnf"),
+			filepath.Join(userHome, ".s3cfg"),
+			filepath.Join(userHome, ".boto"),
+			filepath.Join(userHome, ".cargo", "credentials"),
+			filepath.Join(userHome, ".cargo", "credentials.toml"),
+			filepath.Join(userHome, ".gem", "credentials"),
+			filepath.Join(userHome, ".claude"),
+			filepath.Join(userHome, ".codex"),
 			filepath.Join(userHome, ".config", "gh"),
 			filepath.Join(userHome, ".config", "gcloud"),
+			filepath.Join(userHome, ".config", "opencode"),
+			filepath.Join(userHome, ".zsh_history"),
+			filepath.Join(userHome, ".bash_history"),
+			filepath.Join(userHome, ".psql_history"),
+			filepath.Join(userHome, ".rediscli_history"),
+			filepath.Join(userHome, ".zshenv"),
+			filepath.Join(userHome, ".zprofile"),
+			filepath.Join(userHome, ".zshrc"),
+			filepath.Join(userHome, ".bashrc"),
+			filepath.Join(userHome, ".bash_profile"),
+			filepath.Join(userHome, ".profile"),
 		}
 		for _, target := range hostSecretPaths {
 			args = append(args, "--ro-bind-try", unreadableMask, target)

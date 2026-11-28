@@ -20,26 +20,51 @@ var devAgentProfileTemplate string
 //go:embed mcp.sb
 var mcpProfileTemplate string
 
+// DefaultStrictHomeToolchains enumerates read-only host package caches and runtime
+// toolchains permitted inside $HOME when --strict-home flips $HOME to default-deny.
+var DefaultStrictHomeToolchains = []string{
+	"~/.npm",
+	"~/.cache/pip",
+	"~/go/pkg/mod",
+	"~/.cargo/registry",
+	"~/.cargo/git",
+	"~/Library/Caches/go-build",
+	"~/Library/Caches/pip",
+	"~/.cargo/bin",
+	"~/.rustup",
+	"~/go/bin",
+	"~/.nvm",
+	"~/.fnm",
+	"~/.pyenv",
+	"~/.local/bin",
+	"~/.asdf",
+	"~/.volta",
+	"~/.mise",
+}
+
 // Params contains parameters interpolated into the Seatbelt Scheme profile.
 type Params struct {
-	Profile              string
-	UserHome             string
-	UserHomeData         string
-	WorkspaceRoot        string
-	WorkspaceRootEscaped string
-	ScratchDir           string
-	Airgap               bool
-	ProxyPort            int
-	AllowDirectNet       bool
-	ExtraAllowRead       []string
-	ExtraAllowWrite      []string
-	ExtraDenyRead        []string
-	ExtraDenyWrite       []string
-	AntiLoopback         bool
-	AllowedUnixSockets   []string
-	AllowedLoopbackPorts []int
-	AllowNetwork         string
-	AllowNetworkPort     int
+	Profile                     string
+	UserHome                    string
+	UserHomeData                string
+	WorkspaceRoot               string
+	WorkspaceRootEscaped        string
+	ScratchDir                  string
+	Airgap                      bool
+	ProxyPort                   int
+	AllowDirectNet              bool
+	StrictHome                  bool     // Flip macOS Seatbelt $HOME from denylist to default-deny allowlist (RFC-2026-11-28-72)
+	AllowedHomeToolchains       []string // Explicit read-only toolchain/cache subpaths inside UserHome
+	StrictHomeMetadataAncestors []string // Computed ancestor directories between UserHome and WorkspaceRoot/ScratchDir
+	ExtraAllowRead              []string
+	ExtraAllowWrite             []string
+	ExtraDenyRead               []string
+	ExtraDenyWrite              []string
+	AntiLoopback                bool
+	AllowedUnixSockets          []string
+	AllowedLoopbackPorts        []int
+	AllowNetwork                string
+	AllowNetworkPort            int
 }
 
 // Generator defines the interface for generating platform confinement profiles.
@@ -101,6 +126,26 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
 
 ;; 4. Filesystem Read Policy: Allow system reads; denials follow all allows below
 (allow file-read*)
+{{if .StrictHome}}
+;; 4b. Strict-Home Default-Deny $HOME Mode (RFC-2026-11-28-72)
+;; Deny all reads inside $HOME by default, then re-allow ONLY workspace, scratch,
+;; directory traversal metadata, and explicit read-only toolchains/caches.
+(deny file-read*
+  (subpath "{{.UserHome}}"){{if .UserHomeData}}
+  (subpath "{{.UserHomeData}}"){{end}})
+(allow file-read-metadata
+  (literal "{{.UserHome}}"){{if .UserHomeData}}
+  (literal "{{.UserHomeData}}"){{end}}{{range .StrictHomeMetadataAncestors}}
+  (literal "{{.}}"){{end}})
+(allow file-read*
+  (subpath workspace-root)
+  (subpath "{{.WorkspaceRoot}}")
+  (subpath scratch-dir)
+  (subpath "{{.ScratchDir}}"))
+{{range .AllowedHomeToolchains}}
+(allow file-read* (subpath "{{.}}"))
+{{end}}
+{{end}}
 {{range .ExtraAllowRead}}
 (allow file-read* (subpath "{{.}}"))
 {{end}}
@@ -117,10 +162,10 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
 (allow file-write* (subpath "{{.}}"))
 {{end}}
 
-;; 5b. High-Precedence Credential, Secret & Metadata Denials (AIR-01 / AIR-05)
+;; 5b. High-Precedence Credential, Secret & Metadata Denials (AIR-01 / AIR-05 / RFC-2026-11-28-72)
 ;; Placed strictly AFTER all file-read* and file-write* allows so denials always win.
 
-;; Block host secrets and package/orchestrator credentials (V-01 / AIR-05)
+;; Block host secrets, Locksmith vault/sockets, shell histories/rc, infra/DB creds, AI & browser stores
 (deny file-read* file-write* file-link
   (subpath "{{.UserHome}}/.ssh")
   (subpath "{{.UserHome}}/.aws")
@@ -128,13 +173,53 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
   (subpath "{{.UserHome}}/.kube")
   (subpath "{{.UserHome}}/.docker")
   (subpath "{{.UserHome}}/.fabrial")
+  (subpath "{{.UserHome}}/.locksmith")
+  (subpath "{{.UserHome}}/.config/gh")
   (subpath "{{.UserHome}}/.config/gcloud")
+  (subpath "{{.UserHome}}/.config/opencode")
+  (subpath "{{.UserHome}}/.azure")
+  (subpath "{{.UserHome}}/.terraform.d")
+  (subpath "{{.UserHome}}/.oci")
+  (subpath "{{.UserHome}}/.claude")
+  (subpath "{{.UserHome}}/.codex")
+  (subpath "{{.UserHome}}/Library/Keychains")
+  (subpath "{{.UserHome}}/Library/Cookies")
+  (subpath "{{.UserHome}}/Library/Safari")
+  (subpath "{{.UserHome}}/Library/Application Support/Google/Chrome")
+  (subpath "{{.UserHome}}/Library/Application Support/BraveSoftware")
+  (subpath "{{.UserHome}}/Library/Application Support/Arc")
+  (subpath "{{.UserHome}}/Library/Application Support/Firefox")
   (literal "{{.UserHome}}/.npmrc")
   (subpath "{{.UserHome}}/.npmrc")
   (literal "{{.UserHome}}/.pypirc")
   (subpath "{{.UserHome}}/.pypirc")
   (literal "{{.UserHome}}/.netrc")
-  (subpath "{{.UserHome}}/.netrc"))
+  (subpath "{{.UserHome}}/.netrc")
+  (literal "{{.UserHome}}/.git-credentials")
+  (subpath "{{.UserHome}}/.git-credentials")
+  (literal "{{.UserHome}}/.vault-token")
+  (subpath "{{.UserHome}}/.vault-token")
+  (literal "{{.UserHome}}/.pgpass")
+  (subpath "{{.UserHome}}/.pgpass")
+  (literal "{{.UserHome}}/.my.cnf")
+  (subpath "{{.UserHome}}/.my.cnf")
+  (literal "{{.UserHome}}/.s3cfg")
+  (subpath "{{.UserHome}}/.s3cfg")
+  (literal "{{.UserHome}}/.boto")
+  (subpath "{{.UserHome}}/.boto")
+  (literal "{{.UserHome}}/.cargo/credentials")
+  (literal "{{.UserHome}}/.cargo/credentials.toml")
+  (literal "{{.UserHome}}/.gem/credentials")
+  (literal "{{.UserHome}}/.zsh_history")
+  (literal "{{.UserHome}}/.bash_history")
+  (literal "{{.UserHome}}/.psql_history")
+  (literal "{{.UserHome}}/.rediscli_history")
+  (literal "{{.UserHome}}/.zshenv")
+  (literal "{{.UserHome}}/.zprofile")
+  (literal "{{.UserHome}}/.zshrc")
+  (literal "{{.UserHome}}/.bashrc")
+  (literal "{{.UserHome}}/.bash_profile")
+  (literal "{{.UserHome}}/.profile"))
 
 {{if .UserHomeData}}
 (deny file-read* file-write* file-link
@@ -144,18 +229,58 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
   (subpath "{{.UserHomeData}}/.kube")
   (subpath "{{.UserHomeData}}/.docker")
   (subpath "{{.UserHomeData}}/.fabrial")
+  (subpath "{{.UserHomeData}}/.locksmith")
+  (subpath "{{.UserHomeData}}/.config/gh")
   (subpath "{{.UserHomeData}}/.config/gcloud")
+  (subpath "{{.UserHomeData}}/.config/opencode")
+  (subpath "{{.UserHomeData}}/.azure")
+  (subpath "{{.UserHomeData}}/.terraform.d")
+  (subpath "{{.UserHomeData}}/.oci")
+  (subpath "{{.UserHomeData}}/.claude")
+  (subpath "{{.UserHomeData}}/.codex")
+  (subpath "{{.UserHomeData}}/Library/Keychains")
+  (subpath "{{.UserHomeData}}/Library/Cookies")
+  (subpath "{{.UserHomeData}}/Library/Safari")
+  (subpath "{{.UserHomeData}}/Library/Application Support/Google/Chrome")
+  (subpath "{{.UserHomeData}}/Library/Application Support/BraveSoftware")
+  (subpath "{{.UserHomeData}}/Library/Application Support/Arc")
+  (subpath "{{.UserHomeData}}/Library/Application Support/Firefox")
   (literal "{{.UserHomeData}}/.npmrc")
   (subpath "{{.UserHomeData}}/.npmrc")
   (literal "{{.UserHomeData}}/.pypirc")
   (subpath "{{.UserHomeData}}/.pypirc")
   (literal "{{.UserHomeData}}/.netrc")
-  (subpath "{{.UserHomeData}}/.netrc"))
+  (subpath "{{.UserHomeData}}/.netrc")
+  (literal "{{.UserHomeData}}/.git-credentials")
+  (subpath "{{.UserHomeData}}/.git-credentials")
+  (literal "{{.UserHomeData}}/.vault-token")
+  (subpath "{{.UserHomeData}}/.vault-token")
+  (literal "{{.UserHomeData}}/.pgpass")
+  (subpath "{{.UserHomeData}}/.pgpass")
+  (literal "{{.UserHomeData}}/.my.cnf")
+  (subpath "{{.UserHomeData}}/.my.cnf")
+  (literal "{{.UserHomeData}}/.s3cfg")
+  (subpath "{{.UserHomeData}}/.s3cfg")
+  (literal "{{.UserHomeData}}/.boto")
+  (subpath "{{.UserHomeData}}/.boto")
+  (literal "{{.UserHomeData}}/.cargo/credentials")
+  (literal "{{.UserHomeData}}/.cargo/credentials.toml")
+  (literal "{{.UserHomeData}}/.gem/credentials")
+  (literal "{{.UserHomeData}}/.zsh_history")
+  (literal "{{.UserHomeData}}/.bash_history")
+  (literal "{{.UserHomeData}}/.psql_history")
+  (literal "{{.UserHomeData}}/.rediscli_history")
+  (literal "{{.UserHomeData}}/.zshenv")
+  (literal "{{.UserHomeData}}/.zprofile")
+  (literal "{{.UserHomeData}}/.zshrc")
+  (literal "{{.UserHomeData}}/.bashrc")
+  (literal "{{.UserHomeData}}/.bash_profile")
+  (literal "{{.UserHomeData}}/.profile"))
 {{end}}
 
-;; Fallback defense-in-depth regex for non-standard user profiles
+;; Fallback defense-in-depth regex for non-standard user profiles and volume mounts
 (deny file-read* file-write* file-link
-  (regex #"^(/System/Volumes/Data)?/(Users|home)/[^/]+/\.(ssh|aws|gnupg|kube|docker|fabrial|npmrc|pypirc|netrc|config/gcloud)"))
+  (regex #"^(/System/Volumes/Data)?/(Users|home)/[^/]+/(\.(ssh|aws|gnupg|kube|docker|fabrial|locksmith|npmrc|pypirc|netrc|git-credentials|azure|terraform\.d|vault-token|oci|pgpass|my\.cnf|s3cfg|boto|claude|codex|zsh_history|bash_history|psql_history|rediscli_history|zshenv|zprofile|zshrc|bashrc|bash_profile|profile|config/gh|config/gcloud|config/opencode|cargo/credentials|gem/credentials)|Library/(Keychains|Cookies|Safari|Application Support/(Google/Chrome|BraveSoftware|Arc|Firefox)))"))
 
 ;; Block Docker daemon socket (V-06: Localhost Pivoting)
 (deny file-read* file-write* file-link
@@ -387,6 +512,66 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		strings.EqualFold(p.Profile, "agent") ||
 		strings.EqualFold(p.Profile, "strict-agent") {
 		p.AntiLoopback = true
+	}
+
+	// Default-deny $HOME (--strict-home) is enabled by default for untrusted-agent (RFC-2026-11-28-72).
+	isUntrusted := strings.EqualFold(p.Profile, "untrusted-agent") || strings.EqualFold(p.Profile, "untrusted_agent")
+	if isUntrusted {
+		p.StrictHome = true
+	}
+
+	if p.StrictHome {
+		rawToolchains := p.AllowedHomeToolchains
+		if len(rawToolchains) == 0 {
+			for _, tc := range DefaultStrictHomeToolchains {
+				if isUntrusted && tc == "~/.local/bin" {
+					continue
+				}
+				rawToolchains = append(rawToolchains, tc)
+			}
+		}
+		if p.AllowedHomeToolchains, err = expandAndEscapePaths(rawToolchains); err != nil {
+			return "", err
+		}
+
+		// Compute intermediate directory metadata ancestors between UserHome and WorkspaceRoot/ScratchDir
+		// so getwd()/realpath() traversal works under default-deny $HOME without exposing sibling files.
+		ancestorSet := make(map[string]struct{})
+		var rawAncestors []string
+		collectAncestors := func(baseHome, target string) {
+			if baseHome == "" || target == "" {
+				return
+			}
+			rel, relErr := filepath.Rel(baseHome, target)
+			if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return
+			}
+			cur := filepath.Dir(target)
+			for cur != "" && cur != baseHome && cur != "/" && cur != "." {
+				if _, seen := ancestorSet[cur]; !seen {
+					ancestorSet[cur] = struct{}{}
+					rawAncestors = append(rawAncestors, cur)
+				}
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+				cur = parent
+			}
+		}
+		collectAncestors(rawUserHome, rawWorkspaceRoot)
+		collectAncestors(rawUserHome, p.ScratchDir)
+		if rawUserHomeData != "" {
+			if strings.HasPrefix(rawWorkspaceRoot, "/Users/") {
+				collectAncestors(rawUserHomeData, path.Join("/System/Volumes/Data", filepath.ToSlash(rawWorkspaceRoot)))
+			}
+			if strings.HasPrefix(p.ScratchDir, "/Users/") {
+				collectAncestors(rawUserHomeData, path.Join("/System/Volumes/Data", filepath.ToSlash(p.ScratchDir)))
+			}
+		}
+		if p.StrictHomeMetadataAncestors, err = expandAndEscapePaths(rawAncestors); err != nil {
+			return "", err
+		}
 	}
 
 	// Escape all dynamic path literals & regex prefixes for SBPL (AIR-01)

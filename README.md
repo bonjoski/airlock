@@ -212,6 +212,7 @@ Every primary developer use case is documented with copy-pasteable commands and 
 | **Calm Confinement Explanations (`--why`)** | Inspect why a host credential or worktree path was blocked with progressive disclosure:<br/>`airlock explain ssh --why` | [CLI Contract](#calm-sandbox-denials--progressive-disclosure---why) |
 | **Zero-Secret Opaque Leases & `BLPR-v1` Receipts (MCP)** | Redeem Locksmith opaque `secret_leases` inside `airlock_exec`, fail closed (`exit_code: 40`) on stdout leaks, and emit signed `BLPR-v1` DSSE receipts | [Recipe](#opaque-secret-leases--blpr-v1-provenance-receipts-ub-mcp-v1) |
 | **Scratch Liveness Guards & Honeytoken Tripwires** | Preserve long-lived $N=8$ subagent workspaces with `flock`/`LockFileEx` liveness guards and detect exfiltration via opt-in profile-safe virtual `$HOME` decoys:<br/>`airlock run --profile untrusted-agent --honeytokens -- <cmd>` | [Guide](docs/use-cases/08-scratch-liveness-and-honeytoken-tripwires.md) |
+| **Default-Deny `$HOME` & Workstation Secret Denials (`--strict-home`)** | Block `~/.locksmith`, shell histories/rc files, infra/DB dotfiles, AI stores, keychains & browsers across all profiles, and flip macOS Seatbelt `$HOME` to default-deny allowlist mode:<br/>`airlock run --profile dev-agent --strict-home -- <cmd>` | [Guide](docs/use-cases/09-default-deny-home-and-workstation-secrets.md) |
 
 ### Opaque Secret Leases & `BLPR-v1` Provenance Receipts (`UB-MCP-v1`)
 

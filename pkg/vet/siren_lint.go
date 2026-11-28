@@ -414,6 +414,8 @@ func lintSBPLAST(cfg *config.Config, exprs []sExpr, add func(SirenFinding)) {
 	requiredCreds := []credTarget{
 		{name: "~/.ssh", patterns: []string{"/.ssh", `\.ssh`, "ssh|aws", "(ssh|"}},
 		{name: "~/.aws", patterns: []string{"/.aws", `\.aws`, "|aws|"}},
+		{name: "~/.locksmith", patterns: []string{"/.locksmith", `\.locksmith`, "|locksmith|"}},
+		{name: "~/.zsh_history", patterns: []string{"/.zsh_history", `\.zsh_history`, "|zsh_history|"}},
 		{name: "/var/run/docker.sock", patterns: []string{"docker.sock"}},
 	}
 

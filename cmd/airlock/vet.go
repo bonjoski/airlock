@@ -368,6 +368,7 @@ func loadOrCompileProfile(workspaceRoot, sbplPath, profileName string, cfg *conf
 		ScratchDir:           scratchDir,
 		Airgap:               airgap,
 		ProxyPort:            proxyPort,
+		StrictHome:           cfg != nil && cfg.Filesystem.StrictHome,
 		AntiLoopback:         cfg != nil && cfg.Network.AntiLoopback,
 		AllowedUnixSockets:   cfg.Network.AllowedUnixSockets,
 		AllowedLoopbackPorts: cfg.Network.AllowedLoopbackPorts,

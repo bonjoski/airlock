@@ -232,6 +232,7 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		Airgap:               effectiveAirgap,
 		ProxyPort:            proxyPort,
 		AllowDirectNet:       effectiveAllowDirectNet,
+		StrictHome:           m.opts.StrictHome,
 		AntiLoopback:         antiLoopback,
 		AllowedUnixSockets:   m.opts.AllowedUnixSockets,
 		AllowedLoopbackPorts: m.opts.AllowedLoopbackPorts,

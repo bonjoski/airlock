@@ -55,19 +55,43 @@ var untrustedAgentExtraScrubPrefixes = []string{
 }
 
 // UntrustedAgentDefaultDenyPaths enumerates host credential directories, SSH persistence files,
-// shell rc files, LaunchAgents, cron directories, and host sockets strictly denied read and write.
+// shell rc/history files, Locksmith vault, infra/DB creds, AI/browser stores, LaunchAgents,
+// cron directories, and host sockets strictly denied read and write.
 var UntrustedAgentDefaultDenyPaths = []string{
 	"~/.ssh",
 	"~/.ssh/authorized_keys",
 	"~/.aws",
 	"~/.gnupg",
 	"~/.kube",
+	"~/.docker",
+	"~/.locksmith",
 	"~/.config/gh",
 	"~/.config/gcloud",
+	"~/.config/opencode",
 	"~/.azure",
-	"~/.bashrc",
+	"~/.terraform.d",
+	"~/.vault-token",
+	"~/.oci",
+	"~/.pgpass",
+	"~/.my.cnf",
+	"~/.s3cfg",
+	"~/.boto",
+	"~/.git-credentials",
+	"~/.claude",
+	"~/.codex",
+	"~/.zsh_history",
+	"~/.bash_history",
+	"~/.psql_history",
+	"~/.rediscli_history",
+	"~/.zshenv",
+	"~/.zprofile",
 	"~/.zshrc",
+	"~/.bashrc",
+	"~/.bash_profile",
 	"~/.profile",
+	"~/Library/Keychains",
+	"~/Library/Cookies",
+	"~/Library/Safari",
 	"~/Library/LaunchAgents",
 	"/etc/crontab",
 	"/etc/cron.d",
@@ -427,6 +451,7 @@ func GenerateUntrustedAgentSeatbelt(p seatbelt.Params, cfg UntrustedAgentConfig)
 
 	p.Profile = UntrustedAgentProfileName
 	p.AntiLoopback = true
+	p.StrictHome = true
 	p.AllowDirectNet = false // Untrusted agents NEVER receive direct WAN socket access
 
 	// Default WAN=DENY when neither declared egress allowlist nor keyless proxy is active

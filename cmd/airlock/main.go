@@ -122,6 +122,7 @@ Flags:
   --non-interactive     Headless non-interactive pipe execution (for autonomous agent loops)
   --workspace <path>    Override the detected workspace root directory
   --scratch-base <dir>  Base directory for ephemeral scratch space allocation
+  --strict-home         Flip macOS Seatbelt $HOME from denylist to default-deny allowlist
   --honeytokens         Plant profile-safe opt-in canary decoys in virtual HOME with proxy/DNS tripwires`)
 }
 
@@ -220,6 +221,7 @@ func handleRun(args []string) {
 		nonInteractive    bool
 		workspace         string
 		scratchBase       string
+		strictHome        bool
 		enableHoneytokens bool
 		profileName       string
 		microvm        bool
@@ -251,6 +253,7 @@ func handleRun(args []string) {
 	fs.BoolVar(&nonInteractive, "non-interactive", false, "Force headless non-interactive pipe")
 	fs.StringVar(&workspace, "workspace", "", "Override workspace root")
 	fs.StringVar(&scratchBase, "scratch-base", "", "Scratch directory base")
+	fs.BoolVar(&strictHome, "strict-home", false, "Flip macOS Seatbelt $HOME from denylist to default-deny allowlist")
 	fs.BoolVar(&enableHoneytokens, "honeytokens", false, "Plant profile-safe opt-in canary decoys in virtual HOME with proxy/DNS tripwires")
 
 	// Split flags from command at "--" if present
@@ -381,6 +384,9 @@ func handleRun(args []string) {
 		extraAllowWrite = append(extraAllowWrite, loadedCfg.Filesystem.AllowWrite...)
 		extraDenyRead = append(extraDenyRead, loadedCfg.Filesystem.DenyRead...)
 		extraDenyWrite = append(extraDenyWrite, loadedCfg.Filesystem.DenyWrite...)
+		if loadedCfg.Filesystem.StrictHome {
+			strictHome = true
+		}
 
 		if loadedCfg.Vetting.Enable {
 			vetEnabled = true
@@ -542,6 +548,7 @@ func handleRun(args []string) {
 		ExtraAllowWrite:      extraAllowWrite,
 		ExtraDenyRead:        extraDenyRead,
 		ExtraDenyWrite:       extraDenyWrite,
+		StrictHome:           strictHome,
 		NonInteractive:       nonInteractive,
 		ScratchBase:          scratchBase,
 		EnableHoneytokens:    enableHoneytokens,
