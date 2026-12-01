@@ -31,7 +31,7 @@ func TestGenerateAIAdvisory_Healthy(t *testing.T) {
 	}
 }
 
-func TestGenerateAIAdvisory_WithFailuresAndShieldRedaction(t *testing.T) {
+func TestGenerateAIAdvisory_WithFailuresAndSecretRedaction(t *testing.T) {
 	rep := &Report{
 		Timestamp:     time.Now(),
 		Platform:      "linux/amd64",
@@ -65,7 +65,7 @@ func TestGenerateAIAdvisory_WithFailuresAndShieldRedaction(t *testing.T) {
 		t.Fatalf("GenerateAIAdvisory failed: %v", err)
 	}
 
-	// Verify the AWS secret in Details was shielded and not in the raw response
+	// Verify the AWS secret in Details was redacted and not in the raw response
 	if strings.Contains(advisory, "AKIAIOSFODNN7EXAMPLE") {
 		t.Errorf("advisory leaked unredacted AWS secret: %s", advisory)
 	}

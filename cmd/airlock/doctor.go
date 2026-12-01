@@ -20,7 +20,7 @@ func handleDoctor(args []string) {
 func runDoctor(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("airlock doctor", flag.ContinueOnError)
 	jsonOutput := fs.Bool("json", false, "Output diagnostic report in JSON format")
-	aiOutput := fs.Bool("ai", false, "Analyze diagnostic findings with sovereign Shield-protected AI")
+	aiOutput := fs.Bool("ai", false, "Analyze diagnostic findings with local sovereign AI advisor")
 	workspace := fs.String("workspace", "", "Override workspace root directory")
 	fixMode := fs.Bool("fix", false, "Automatically repair misconfigured shims, permissions, and declarative policy")
 	showWhy := fs.Bool("why", false, "Show technical Mach/SBPL diagnostic details and nested-sandbox context")
@@ -88,7 +88,7 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			fmt.Fprintf(stderr, "airlock doctor: AI advisory failed: %v\n", err)
 		} else {
-			fmt.Fprintln(stdout, "\n[Shield Protected AI Advisory]")
+			fmt.Fprintln(stdout, "\n[Local Redacted AI Advisory]")
 			fmt.Fprintln(stdout, advisory)
 		}
 	}
