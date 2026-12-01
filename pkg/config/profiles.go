@@ -186,10 +186,10 @@ var WebWorkerDefaultShellDenials = []string{
 func GetBuiltinProfile(name string) (*Config, error) {
 	norm := strings.ToLower(strings.TrimSpace(name))
 	switch norm {
-	case "", ProfileDefault:
+	case "":
 		return DefaultConfig(), nil
 
-	case ProfileStandard, "standard-local-sandbox", "standard_local_sandbox":
+	case ProfileDefault, ProfileStandard, "standard-local-sandbox", "standard_local_sandbox":
 		cfg := DefaultConfig()
 		cfg.Version = "1"
 		cfg.Mode = ModeStrict
@@ -218,6 +218,10 @@ func GetBuiltinProfile(name string) (*Config, error) {
 	case ProfileStrict:
 		cfg := DefaultConfig()
 		cfg.Mode = ModeStrict
+		cfg.Filesystem.StrictHome = true
+		cfg.Filesystem.DenyRead = make([]string, len(DevAgentDefaultDenyPaths))
+		copy(cfg.Filesystem.DenyRead, DevAgentDefaultDenyPaths)
+		cfg.Filesystem.DenyWrite = append(append([]string(nil), DevAgentDefaultDenyPaths...), ".git")
 		cfg.Vetting.Enable = true
 		cfg.Vetting.Strict = true
 		return cfg, nil
@@ -399,7 +403,8 @@ func GetBuiltinProfile(name string) (*Config, error) {
 		cfg.Network.AllowDomains = nil
 		cfg.Network.UnknownDomainAction = "refused"
 
-		// 2. Filesystem: Strict host credential, SSH persistence, shell rc, LaunchAgents & cron lockdown
+		// 2. Filesystem: Default-deny $HOME (--strict-home) + host credential, SSH persistence, shell rc, LaunchAgents & cron lockdown
+		cfg.Filesystem.StrictHome = true
 		cfg.Filesystem.DenyRead = make([]string, len(UntrustedAgentDefaultDenyPaths))
 		copy(cfg.Filesystem.DenyRead, UntrustedAgentDefaultDenyPaths)
 		cfg.Filesystem.DenyWrite = append(append([]string(nil), UntrustedAgentDefaultDenyPaths...), ".git")
@@ -460,6 +465,9 @@ func MergeProfiles(base *Config, overlay *Config) *Config {
 		merged.Env.Deny = append(merged.Env.Deny, overlay.Env.Deny...)
 	}
 
+	if overlay.Filesystem.StrictHome {
+		merged.Filesystem.StrictHome = true
+	}
 	if len(overlay.Filesystem.AllowRead) > 0 {
 		merged.Filesystem.AllowRead = append(merged.Filesystem.AllowRead, overlay.Filesystem.AllowRead...)
 	}

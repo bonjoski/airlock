@@ -3,9 +3,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -13,7 +19,6 @@ import (
 	"github.com/bonjoski/airlock/pkg/bridge"
 	"github.com/bonjoski/airlock/pkg/config"
 	"github.com/bonjoski/airlock/pkg/interactive"
-	"github.com/bonjoski/airlock/pkg/mcp"
 	"github.com/bonjoski/airlock/pkg/profile"
 	"github.com/bonjoski/airlock/pkg/pty"
 	"github.com/bonjoski/airlock/pkg/redact"
@@ -21,121 +26,134 @@ import (
 	"github.com/bonjoski/airlock/pkg/shim"
 	"github.com/bonjoski/airlock/pkg/ux"
 	"github.com/bonjoski/airlock/pkg/version"
+	"gopkg.in/yaml.v3"
 )
 
 func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
+	os.Exit(dispatch(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func dispatch(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		ux.RenderRootHelp(stdout, false)
+		return ux.ExitUsage
 	}
 
-	firstArg := os.Args[1]
+	firstArg := args[0]
 
 	switch firstArg {
 	case "help", "-h", "--help":
-		printUsage()
-		os.Exit(0)
+		showAll := false
+		for _, a := range args[1:] {
+			if a == "--all" || a == "-all" {
+				showAll = true
+			}
+		}
+		ux.RenderRootHelp(stdout, showAll)
+		return ux.ExitSuccess
 	case "version", "-v", "--version":
-		if version.Commit != "unknown" && version.Commit != "" {
-			fmt.Printf("Airlock version %s (%s, built %s)\n", version.Version, version.Commit, version.BuildTime)
-		} else {
-			fmt.Printf("Airlock version %s\n", version.Version)
-		}
-		os.Exit(0)
+		return runVersion(args[1:], stdout, stderr)
 	case "init":
-		handleInit(os.Args[2:])
-		os.Exit(0)
+		return runInit(args[1:], stdout, stderr)
 	case "config":
-		handleConfig(os.Args[2:])
-		os.Exit(0)
+		return runConfig(args[1:], stdout, stderr)
 	case "shim":
-		handleShim(os.Args[2:])
-		os.Exit(0)
+		return runShim(args[1:], stdout, stderr)
 	case "doctor":
-		handleDoctor(os.Args[2:])
-		os.Exit(0)
+		return runDoctor(args[1:], stdout, stderr)
 	case "vet":
-		os.Exit(runVet(os.Args[2:], os.Stdout, os.Stderr))
+		return runVet(args[1:], stdout, stderr)
 	case "audit":
-		handleAudit(os.Args[2:])
-		os.Exit(0)
+		return runAudit(args[1:], stdout, stderr)
 	case "mcp":
-		handleMCP(os.Args[2:])
-		os.Exit(0)
+		return runMCP(args[1:], stdout, stderr)
 	case "profile", "profiles":
-		handleProfile(os.Args[2:])
-		os.Exit(0)
+		return runProfile(args[1:], stdout, stderr)
 	case "explain":
-		os.Exit(runExplain(os.Args[2:], os.Stdout, os.Stderr))
+		return runExplain(args[1:], stdout, stderr)
+	case "gc":
+		return runGC(args[1:], stdout, stderr)
+	case "completion":
+		return runCompletion(args[1:], stdout, stderr)
 	case "run", "exec":
-		handleRun(os.Args[2:])
+		return runExec(args[1:], stdout, stderr)
 	default:
-		// Direct shorthand: airlock npm install, airlock pip install, etc.
-		if strings.HasPrefix(firstArg, "-") {
-			// User passed top-level flags, e.g. airlock --airgap npm install
-			handleRun(os.Args[1:])
-		} else {
-			// Direct command without flags: airlock npm install
-			handleRun(os.Args[1:])
-		}
+		// Direct shorthand: airlock npm install, airlock --airgap npm install
+		return runExec(args, stdout, stderr)
 	}
 }
 
-func printUsage() {
-	fmt.Println(`Airlock — Minimalist Workstation Sandbox for Untrusted Package Installs & Agentic Loops
+func runVersion(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("airlock version", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Output version metadata as structured JSON")
+	quiet := fs.Bool("quiet", false, "Print bare semantic version only")
+	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
 
-Usage:
-  airlock run [flags] -- <command> [args...]
-  airlock exec [flags] -- <command> [args...]
-  airlock <command> [args...]
-  airlock vet [--strict] [--dir <path>] [--workspace <path>] [--profile <name>] [--config <path>] [--sbpl <path>] [--json] [--why] [-- <command>]
-  airlock init [--type <node|python|rust|go>]
-  airlock config validate [--config <path>]
-  airlock shim install [--target <dir>]
-  airlock shim uninstall [--target <dir>]
-  airlock doctor [--json] [--ai] [--workspace <path>] [--fix]
-  airlock audit [list|tail|stats|export] [flags]
-  airlock profile [list]
-  airlock explain [sandbox|shims|seatbelt|landlock|ssh|worktree] [--why] [--json]
-  airlock mcp
-  airlock mcp wrap [--lockfile <path>] [--cache-dir <dir>] [--allow-network <host:port>] -- <command> [args...]
-  airlock version
+	usage := "Usage: airlock version [--json] [-q|--quiet]\n\nPrint Airlock semantic version and build metadata."
+	if handled, code := parseFlagSet(fs, args, stdout, stderr, usage, "airlock version --help"); handled {
+		return code
+	}
 
-Flags:
-  --why                 Progressive disclosure: expand confinement rationale and references on errors
-  --json                Emit structured UB-CLI-v2 FixForwardError JSON on confinement/CLI errors
-  --profile <name>      Execution profile (standard, agent, dev-agent, untrusted-agent, mcp-gateway, web-worker, strict, airgap, default)
-  --allow-egress <doms> Comma-separated declared API hostnames for untrusted-agent egress (rejects wildcards/RFC1918/IMDS)
-  --keyless-proxy <ip>  Strict loopback proxy ip:port (127.0.0.1:<port> or [::1]:<port>) for keyless credential swapping
-  --microvm             Tier 2 Confinement via Aegisbox hypervisor MicroVM
-  --lease-secret <keys> Comma-separated secrets to lease dynamically via Locksmith
-  --session-ticket <tk> Session ticket for autonomous agent batch loops
-  --debug               Verbose diagnostics (e.g. static ELF capability pre-pass)
-  --config <path>       Path to custom airlock.yaml declarative policy file
-  --airgap              Total offline isolation (denies all outbound network traffic)
-  --net                 Permit direct external outbound networking (development mode)
-  --allow-domain <dom>  Comma-separated list of additional permitted registry domains
-  --keep-env <var>      Comma-separated list of environment variables to preserve
-  --vet                 Enable Argus pre-execution static analysis inspection
-  --vet-strict          Fail closed / block execution on High or Critical security findings
-  --vetpkg <path>       Path to external vetpkg / argus binary analyzer
-  --non-interactive     Headless non-interactive pipe execution (for autonomous agent loops)
-  --workspace <path>    Override the detected workspace root directory
-  --scratch-base <dir>  Base directory for ephemeral scratch space allocation
-  --strict-home         Flip macOS Seatbelt $HOME from denylist to default-deny allowlist
-  --honeytokens         Plant profile-safe opt-in canary decoys in virtual HOME with proxy/DNS tripwires`)
+	if isJSONOutput(*asJSON) {
+		payload := struct {
+			Tool      string `json:"tool"`
+			Version   string `json:"version"`
+			Commit    string `json:"commit"`
+			BuildTime string `json:"build_time"`
+			Platform  string `json:"platform"`
+		}{
+			Tool:      "airlock",
+			Version:   version.Version,
+			Commit:    version.Commit,
+			BuildTime: version.BuildTime,
+			Platform:  fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(payload)
+		return ux.ExitSuccess
+	}
+
+	if *quiet {
+		_, _ = fmt.Fprintln(stdout, version.Version)
+		return ux.ExitSuccess
+	}
+
+	if version.Commit != "unknown" && version.Commit != "" {
+		_, _ = fmt.Fprintf(stdout, "Airlock version %s (%s, built %s)\n", version.Version, version.Commit, version.BuildTime)
+	} else {
+		_, _ = fmt.Fprintf(stdout, "Airlock version %s\n", version.Version)
+	}
+	return ux.ExitSuccess
 }
 
-func handleInit(args []string) {
-	fs := flag.NewFlagSet("airlock init", flag.ExitOnError)
-	projectType := fs.String("type", "", "Project profile: node, python, rust, go, or general")
+func runInit(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("airlock init", flag.ContinueOnError)
+	projectType := fs.String("type", "", "Project profile: node, python, rust, go, swift, agent, java, dotnet, ruby, container, or general")
 	force := fs.Bool("force", false, "Overwrite existing policy file if present")
 	outPath := fs.String("output", "airlock.yaml", "Destination configuration file path")
-	_ = fs.Parse(args)
+	asJSON := fs.Bool("json", false, "Output initialization result as structured JSON")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
+
+	usage := "Usage: airlock init [--type <node|python|rust|go|swift|agent|general>] [--output <path>] [--force] [--json] [-q|--quiet]\n\nGenerate a project-tailored airlock.yaml declarative policy file."
+	if handled, code := parseFlagSet(fs, args, stdout, stderr, usage, "airlock init --help"); handled {
+		return code
+	}
+
+	effectiveJSON := isJSONOutput(*asJSON)
 
 	if _, err := os.Stat(*outPath); err == nil && !*force {
-		fmt.Fprintf(os.Stderr, "airlock: %s already exists (use --force to overwrite)\n", *outPath)
-		os.Exit(1)
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_CONFIG_EXISTS",
+			Summary:        fmt.Sprintf("%s already exists", *outPath),
+			RemediationCmd: fmt.Sprintf("airlock init --output %s --force", *outPath),
+			WhyOneLiner:    "Airlock refuses to overwrite an existing policy file unless --force is passed.",
+			ExitCode:       ux.ExitError,
+		}
+		_ = ffe.Render(stderr, effectiveJSON, false)
+		return ux.ExitError
 	}
 
 	typ := *projectType
@@ -145,110 +163,291 @@ func handleInit(args []string) {
 
 	content := config.GenerateTemplate(typ)
 	if err := os.WriteFile(*outPath, []byte(content), 0644); err != nil {
-		fmt.Fprintf(os.Stderr, "airlock: failed to write %s: %v\n", *outPath, err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "airlock: failed to write %s: %v\n", *outPath, err)
+		return ux.ExitError
 	}
 
-	fmt.Printf("Airlock: initialized %s declarative policy (%s profile)\n", *outPath, typ)
+	if effectiveJSON {
+		payload := struct {
+			Path        string `json:"path"`
+			ProjectType string `json:"project_type"`
+			Created     bool   `json:"created"`
+		}{
+			Path:        *outPath,
+			ProjectType: typ,
+			Created:     true,
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(payload)
+		return ux.ExitSuccess
+	}
+
+	if !*quiet {
+		_, _ = fmt.Fprintf(stdout, "Airlock: initialized %s declarative policy (%s profile)\n", *outPath, typ)
+	}
+	return ux.ExitSuccess
 }
 
-func handleConfig(args []string) {
-	if len(args) == 0 {
-		fmt.Println("Usage: airlock config validate [--config <path>]")
-		os.Exit(1)
+func runConfig(args []string, stdout, stderr io.Writer) int {
+	usage := `Airlock Config — Declarative Policy Validation & Inspection
+
+Usage:
+  airlock config validate [--config <path>] [--json] [-q|--quiet]
+  airlock config show [--config <path>] [--json] [-q|--quiet]
+
+Subcommands:
+  validate  Validate syntax and security guardrails for airlock.yaml / .airlock.yaml
+  show      Display the active discovered (or explicit) declarative policy`
+
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		_, _ = fmt.Fprintln(stdout, usage)
+		return ux.ExitSuccess
 	}
-	if args[0] == "validate" {
-		fs := flag.NewFlagSet("airlock config validate", flag.ExitOnError)
-		configPath := fs.String("config", "", "Path to configuration file")
-		_ = fs.Parse(args[1:])
 
-		path := *configPath
-		var cfg *config.Config
-		var issues []config.ValidationIssue
-		var err error
-		if path != "" {
-			cfg, issues, err = config.LoadFromFileWithIssues(path)
-		} else {
-			path, _, _ = config.DiscoverConfig(".")
-			if path != "" {
-				cfg, issues, err = config.LoadFromFileWithIssues(path)
-			}
+	switch args[0] {
+	case "validate":
+		return runConfigValidate(args[1:], stdout, stderr)
+	case "show":
+		return runConfigShow(args[1:], stdout, stderr)
+	default:
+		if strings.HasPrefix(args[0], "-") {
+			ffe := ux.FormatUnknownFlagError("airlock config", fmt.Sprintf("flag provided but not defined: %s", args[0]), "airlock config --help")
+			_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+			return ux.ExitUsage
 		}
-
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "airlock config: invalid configuration: %v\n", err)
-			os.Exit(1)
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_CLI_USAGE_ERROR",
+			Summary:        fmt.Sprintf("Unknown config subcommand %q (supported: validate, show)", args[0]),
+			RemediationCmd: "airlock config --help",
+			WhyOneLiner:    "Use `airlock config validate` or `airlock config show`.",
+			ExitCode:       ux.ExitUsage,
 		}
+		_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+		return ux.ExitUsage
+	}
+}
 
-		if cfg == nil {
-			fmt.Println("airlock config: no airlock.yaml or .airlockrc found (using baseline hardened defaults)")
-			os.Exit(0)
+func runConfigValidate(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("airlock config validate", flag.ContinueOnError)
+	configPath := fs.String("config", "", "Path to configuration file")
+	asJSON := fs.Bool("json", false, "Output validation report as structured JSON")
+	quiet := fs.Bool("quiet", false, "Suppress terminal output (exit code reflects validity)")
+	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
+
+	usage := "Usage: airlock config validate [--config <path>] [--json] [-q|--quiet]\n\nValidate airlock.yaml syntax and invariant security guardrails."
+	if handled, code := parseFlagSet(fs, args, stdout, stderr, usage, "airlock config validate --help"); handled {
+		return code
+	}
+
+	effectiveJSON := isJSONOutput(*asJSON)
+
+	path := *configPath
+	var cfg *config.Config
+	var issues []config.ValidationIssue
+	var err error
+	if path != "" {
+		cfg, issues, err = config.LoadFromFileWithIssues(path)
+	} else {
+		path, cfg, issues, err = config.DiscoverConfigWithIssues(".")
+	}
+
+	if err != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_CONFIG_INVALID",
+			Summary:        fmt.Sprintf("Invalid configuration: %v", err),
+			RemediationCmd: "airlock init --force",
+			WhyOneLiner:    "Fix YAML/JSON syntax or schema errors in your airlock policy file.",
+			ExitCode:       ux.ExitUsage,
 		}
+		_ = ffe.Render(stderr, effectiveJSON, false)
+		return ux.ExitUsage
+	}
 
-		if len(issues) > 0 {
-			fmt.Printf("airlock config: %s validated with security guardrail alerts:\n", path)
-			for _, issue := range issues {
-				fmt.Printf("  [%s] %s: %s\n", issue.Severity, issue.Field, issue.Message)
-			}
-		} else {
-			fmt.Printf("airlock config: %s is valid (mode: %s, allow_domains: %d, allow_read: %d, allow_write: %d)\n",
-				path, cfg.Mode, len(cfg.Network.AllowDomains), len(cfg.Filesystem.AllowRead), len(cfg.Filesystem.AllowWrite))
+	if effectiveJSON {
+		payload := struct {
+			Valid           bool                     `json:"valid"`
+			Path            string                   `json:"path,omitempty"`
+			UsingDefaults   bool                     `json:"using_defaults"`
+			Mode            config.Mode              `json:"mode,omitempty"`
+			StrictHome      bool                     `json:"strict_home"`
+			AllowDomains    int                      `json:"allow_domains"`
+			AllowRead       int                      `json:"allow_read"`
+			AllowWrite      int                      `json:"allow_write"`
+			GuardrailIssues []config.ValidationIssue `json:"guardrail_issues"`
+		}{
+			Valid:           true,
+			Path:            path,
+			UsingDefaults:   cfg == nil,
+			GuardrailIssues: issues,
+		}
+		if payload.GuardrailIssues == nil {
+			payload.GuardrailIssues = []config.ValidationIssue{}
+		}
+		if cfg != nil {
+			payload.Mode = cfg.Mode
+			payload.StrictHome = cfg.Filesystem.StrictHome
+			payload.AllowDomains = len(cfg.Network.AllowDomains)
+			payload.AllowRead = len(cfg.Filesystem.AllowRead)
+			payload.AllowWrite = len(cfg.Filesystem.AllowWrite)
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(payload)
+		return ux.ExitSuccess
+	}
+
+	if *quiet {
+		return ux.ExitSuccess
+	}
+
+	if cfg == nil {
+		_, _ = fmt.Fprintln(stdout, "airlock config: no airlock.yaml or .airlockrc found (using baseline hardened defaults)")
+		return ux.ExitSuccess
+	}
+
+	if len(issues) > 0 {
+		_, _ = fmt.Fprintf(stdout, "airlock config: %s validated with security guardrail alerts:\n", path)
+		for _, issue := range issues {
+			_, _ = fmt.Fprintf(stdout, "  [%s] %s: %s\n", issue.Severity, issue.Field, issue.Message)
 		}
 	} else {
-		fmt.Printf("airlock config: unknown subcommand %q\n", args[0])
-		os.Exit(1)
+		_, _ = fmt.Fprintf(stdout, "airlock config: %s is valid (mode: %s, strict_home: %v, allow_domains: %d, allow_read: %d, allow_write: %d)\n",
+			path, cfg.Mode, cfg.Filesystem.StrictHome, len(cfg.Network.AllowDomains), len(cfg.Filesystem.AllowRead), len(cfg.Filesystem.AllowWrite))
 	}
+	return ux.ExitSuccess
+}
+
+func runConfigShow(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("airlock config show", flag.ContinueOnError)
+	configPath := fs.String("config", "", "Explicit path to configuration file")
+	asJSON := fs.Bool("json", false, "Output effective configuration as structured JSON")
+	quiet := fs.Bool("quiet", false, "Suppress header comments")
+	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
+
+	usage := "Usage: airlock config show [--config <path>] [--json] [-q|--quiet]\n\nDisplay the effective declarative Airlock configuration."
+	if handled, code := parseFlagSet(fs, args, stdout, stderr, usage, "airlock config show --help"); handled {
+		return code
+	}
+
+	effectiveJSON := isJSONOutput(*asJSON)
+
+	path := *configPath
+	var cfg *config.Config
+	var issues []config.ValidationIssue
+	var err error
+	if path != "" {
+		cfg, issues, err = config.LoadFromFileWithIssues(path)
+	} else {
+		path, cfg, issues, err = config.DiscoverConfigWithIssues(".")
+	}
+
+	if err != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_CONFIG_INVALID",
+			Summary:        fmt.Sprintf("Failed to load configuration: %v", err),
+			RemediationCmd: "airlock config validate",
+			WhyOneLiner:    "Verify YAML/JSON syntax before inspecting the effective configuration.",
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, effectiveJSON, false)
+		return ux.ExitUsage
+	}
+
+	source := path
+	if cfg == nil {
+		cfg = config.DefaultConfig()
+		source = "defaults"
+	}
+
+	if effectiveJSON {
+		payload := struct {
+			Source          string                   `json:"source"`
+			Config          *config.Config           `json:"config"`
+			GuardrailIssues []config.ValidationIssue `json:"guardrail_issues"`
+		}{
+			Source:          source,
+			Config:          cfg,
+			GuardrailIssues: issues,
+		}
+		if payload.GuardrailIssues == nil {
+			payload.GuardrailIssues = []config.ValidationIssue{}
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(payload)
+		return ux.ExitSuccess
+	}
+
+	if !*quiet {
+		_, _ = fmt.Fprintf(stdout, "# Source: %s\n", source)
+	}
+	raw, marshalErr := yaml.Marshal(cfg)
+	if marshalErr != nil {
+		fmt.Fprintf(stderr, "airlock config: failed to format YAML: %v\n", marshalErr)
+		return ux.ExitError
+	}
+	_, _ = fmt.Fprint(stdout, string(raw))
+	return ux.ExitSuccess
 }
 
 func detectProjectType(dir string) string {
 	return config.DetectProjectType(dir)
 }
 
-func handleRun(args []string) {
+func runExec(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("airlock run", flag.ContinueOnError)
 
 	var (
-		configPath     string
-		airgap         bool
-		allowDirectNet bool
-		allowDomains   string
-		allowEgress    string
-		keylessProxy   string
-		keepEnv        string
-		vetEnabled     bool
-		vetStrict      bool
-		vetTool        string
+		configPath        string
+		airgap            bool
+		allowDirectNet    bool
+		allowDomains      string
+		allowEgress       string
+		keylessProxy      string
+		keepEnv           string
+		vetEnabled        bool
+		vetStrict         bool
+		vetTool           string
 		nonInteractive    bool
 		workspace         string
 		scratchBase       string
 		strictHome        bool
 		enableHoneytokens bool
 		profileName       string
-		microvm        bool
-		leaseSecrets   string
-		sessionTicket  string
-		debug          bool
-		showWhy        bool
-		asJSON         bool
+		microvm           bool
+		leaseSecrets      string
+		sessionTicket     string
+		debug             bool
+		showWhy           bool
+		asJSON            bool
+		dryRun            bool
+		quiet             bool
 	)
 
 	fs.StringVar(&configPath, "config", "", "Path to declarative policy file")
-	fs.StringVar(&profileName, "profile", "", "Execution profile: standard, agent, dev-agent, untrusted-agent, mcp-gateway, web-worker, strict, airgap, default")
+	fs.StringVar(&profileName, "profile", "", fmt.Sprintf("Execution profile: %s", ux.ProfileNamesCSV()))
 	fs.BoolVar(&microvm, "microvm", false, "Tier 2 hypervisor MicroVM isolation via Aegisbox")
 	fs.StringVar(&leaseSecrets, "lease-secret", "", "Comma-separated secrets to lease via Locksmith")
 	fs.StringVar(&sessionTicket, "session-ticket", "", "Session ticket for batch agent sub-commands")
 	fs.BoolVar(&debug, "debug", false, "Enable verbose diagnostics (e.g. ELF pre-pass)")
 	fs.BoolVar(&showWhy, "why", false, "Progressive disclosure of sandbox confinement details on errors")
-	fs.BoolVar(&asJSON, "json", false, "Emit structured UB-CLI-v2 FixForwardError JSON on errors")
-	fs.BoolVar(&airgap, "airgap", false, "Offline isolation")
-	fs.BoolVar(&allowDirectNet, "net", false, "Permit direct external network")
-	fs.StringVar(&allowDomains, "allow-domain", "", "Additional registry domains")
-	fs.StringVar(&allowEgress, "allow-egress", "", "Comma-separated declared API hostnames for untrusted-agent egress")
+	fs.BoolVar(&asJSON, "json", false, "Emit structured JSON output (or UB-CLI-v2 FixForwardError JSON on errors)")
+	fs.BoolVar(&dryRun, "dry-run", false, "Preview compiled SBPL/Landlock policy, mounts, and scrubbed env keys (zero execs, zero leases)")
+	fs.BoolVar(&quiet, "quiet", false, "Suppress non-essential warnings")
+	fs.BoolVar(&quiet, "q", false, "Shorthand for --quiet")
+	fs.BoolVar(&airgap, "airgap", false, "Offline isolation (denies all outbound network traffic)")
+	fs.BoolVar(&allowDirectNet, "net", false, "Permit direct external network (development escape hatch; human-approved only)")
+	fs.StringVar(&allowDomains, "allow-domain", "", "Deprecated alias for --allow-egress (prefer --allow-egress)")
+	fs.StringVar(&allowEgress, "allow-egress", "", "Comma-separated declared API/registry hostnames (rejects wildcards/RFC1918/IMDS on untrusted-agent)")
 	fs.StringVar(&keylessProxy, "keyless-proxy", "", "Strict loopback proxy ip:port (127.0.0.1:<port> or [::1]:<port>)")
-	fs.StringVar(&keepEnv, "keep-env", "", "Preserve environment variables")
+	fs.StringVar(&keepEnv, "keep-env", "", "Preserve environment variable keys")
 	fs.BoolVar(&vetEnabled, "vet", false, "Enable Argus static analysis inspection")
-	fs.BoolVar(&vetStrict, "vet-strict", false, "Fail closed on high/critical findings")
-	fs.StringVar(&vetTool, "vetpkg", "", "Path to external vetpkg/argus analyzer (deprecated)")
+	fs.BoolVar(&vetStrict, "vet-strict", false, "Fail closed on high/critical findings (exit 30)")
+	fs.StringVar(&vetTool, "vetpkg", "", "Deprecated alias for --argus")
 	fs.StringVar(&vetTool, "argus", "", "Path to external argus analyzer")
 	fs.BoolVar(&nonInteractive, "non-interactive", false, "Force headless non-interactive pipe")
 	fs.StringVar(&workspace, "workspace", "", "Override workspace root")
@@ -256,40 +455,16 @@ func handleRun(args []string) {
 	fs.BoolVar(&strictHome, "strict-home", false, "Flip macOS Seatbelt $HOME from denylist to default-deny allowlist")
 	fs.BoolVar(&enableHoneytokens, "honeytokens", false, "Plant profile-safe opt-in canary decoys in virtual HOME with proxy/DNS tripwires")
 
-	// Split flags from command at "--" if present
-	cmdIndex := -1
-	for i, arg := range args {
-		if arg == "--" {
-			cmdIndex = i
-			break
-		}
+	flagArgs, cmdArgs := splitFlagAndCmdArgs(args, fs)
+
+	usageHeader := "Usage: airlock run [flags] -- <command> [args...]\n\nExecute a command inside sub-15ms OS kernel confinement (use --dry-run to preview compiled rules)."
+	if handled, code := parseFlagSet(fs, flagArgs, stdout, stderr, usageHeader, "airlock run --help"); handled {
+		return code
 	}
 
-	var flagArgs []string
-	var cmdArgs []string
+	effectiveJSON := isJSONOutput(asJSON)
 
-	if cmdIndex != -1 {
-		flagArgs = args[:cmdIndex]
-		cmdArgs = args[cmdIndex+1:]
-	} else {
-		var nonFlagStart = -1
-		for i, arg := range args {
-			if !strings.HasPrefix(arg, "-") {
-				nonFlagStart = i
-				break
-			}
-		}
-		if nonFlagStart != -1 {
-			flagArgs = args[:nonFlagStart]
-			cmdArgs = args[nonFlagStart:]
-		} else {
-			flagArgs = args
-		}
-	}
-
-	_ = fs.Parse(flagArgs)
-
-	if len(cmdArgs) == 0 {
+	if len(cmdArgs) == 0 && !dryRun {
 		ffe := &ux.FixForwardError{
 			Tool:           "airlock",
 			Code:           "AIRLOCK_MISSING_COMMAND",
@@ -297,10 +472,10 @@ func handleRun(args []string) {
 			RemediationCmd: "airlock run -- npm test",
 			WhyOneLiner:    "Pass the command to confine after `--` or directly after `airlock`.",
 			DeepWhy:        "Airlock wraps any package manager, test runner, or coding agent inside sub-15ms kernel confinement without requiring YAML configuration.",
-			ExitCode:       1,
+			ExitCode:       ux.ExitUsage,
 		}
-		_ = ffe.Render(os.Stderr, asJSON, showWhy)
-		os.Exit(1)
+		_ = ffe.Render(stderr, effectiveJSON, showWhy)
+		return ux.ExitUsage
 	}
 
 	// 1. Resolve Workspace Root and Working Directory
@@ -315,12 +490,28 @@ func handleRun(args []string) {
 	// 2. Discover & Load Declarative Policy (airlock.yaml) or Profile
 	var loadedCfg *config.Config
 	var discoveredConfigPath string
+	var dryRunWarnings []string
+
+	if allowDomains != "" {
+		dryRunWarnings = append(dryRunWarnings, "--allow-domain is a deprecated alias for --allow-egress; prefer --allow-egress.")
+	}
 
 	if profileName != "" {
+		if strings.EqualFold(strings.TrimSpace(profileName), config.ProfileDefault) {
+			dryRunWarnings = append(dryRunWarnings, "profile 'default' is a deprecated alias for 'standard'; prefer --profile standard.")
+		}
 		prof, err := config.GetBuiltinProfile(profileName)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "airlock: %v\n", err)
-			os.Exit(1)
+			ffe := &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_UNKNOWN_PROFILE",
+				Summary:        err.Error(),
+				RemediationCmd: "airlock profile list",
+				WhyOneLiner:    fmt.Sprintf("Available profiles: %s.", ux.ProfileNamesCSV()),
+				ExitCode:       ux.ExitUsage,
+			}
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
+			return ux.ExitUsage
 		}
 		loadedCfg = prof
 		// If profile is agent and no secrets explicitly specified, auto-lease common agent credentials
@@ -332,8 +523,16 @@ func handleRun(args []string) {
 	if configPath != "" {
 		cfg, err := config.LoadFromFile(configPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "airlock: error loading config %q: %v\n", configPath, err)
-			os.Exit(1)
+			ffe := &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_CONFIG_INVALID",
+				Summary:        fmt.Sprintf("Error loading config %q: %v", configPath, err),
+				RemediationCmd: fmt.Sprintf("airlock config validate --config %s", configPath),
+				WhyOneLiner:    "Verify YAML/JSON syntax in the specified policy file.",
+				ExitCode:       ux.ExitUsage,
+			}
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
+			return ux.ExitUsage
 		}
 		if config.IsUntrustedWorkspaceConfigPath(configPath, resolvedWorkspace) {
 			loadedCfg, _ = config.AttenuateWorkspaceConfig(loadedCfg, cfg, resolvedWorkspace)
@@ -411,13 +610,13 @@ func handleRun(args []string) {
 				Code:           "AIRLOCK_INVALID_EGRESS_ALLOWLIST",
 				Summary:        err.Error(),
 				RemediationCmd: "airlock run --profile untrusted-agent --allow-egress api.anthropic.com -- <cmd>",
-				WhyOneLiner:    "Untrusted-agent egress allowlists only accept declared public FQDNs; wildcards, RFC1918, and IMDS addresses are blocked fail-closed.",
+				WhyOneLiner:    "Egress allowlists only accept declared public FQDNs; wildcards, RFC1918, and IMDS addresses are blocked fail-closed.",
 				DeepWhy:        "To prevent data exfiltration and SSRF to local services or cloud metadata (169.254.169.254), --allow-egress strictly rejects wildcards (*), shell metacharacters, private IPv4/IPv6 ranges, and local hostnames.",
 				References:     []string{"RFC-2026-11-27-70", "CWE-918", "OWASP-LLM06"},
-				ExitCode:       1,
+				ExitCode:       ux.ExitUsage,
 			}
-			_ = ffe.Render(os.Stderr, asJSON, showWhy)
-			os.Exit(1)
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
+			return ux.ExitUsage
 		}
 	}
 
@@ -433,10 +632,10 @@ func handleRun(args []string) {
 				WhyOneLiner:    "Keyless proxies must bind strictly to a canonical loopback IP and port (127.0.0.1:<port> or [::1]:<port>).",
 				DeepWhy:        "Airlock validates --keyless-proxy via netip.ParseAddrPort and rejects hostnames, remote IPs, and non-loopback addresses to prevent credential redirection or DNS rebinding.",
 				References:     []string{"RFC-2026-11-27-70", "CWE-918"},
-				ExitCode:       1,
+				ExitCode:       ux.ExitUsage,
 			}
-			_ = ffe.Render(os.Stderr, asJSON, showWhy)
-			os.Exit(1)
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
+			return ux.ExitUsage
 		}
 		validatedKeylessProxy = ap.String()
 		allowedLoopbackPorts = append(allowedLoopbackPorts, int(ap.Port()))
@@ -444,6 +643,7 @@ func handleRun(args []string) {
 
 	isUntrustedAgent := strings.EqualFold(profileName, config.ProfileUntrustedAgent) || strings.EqualFold(profileName, "untrusted_agent")
 	if isUntrustedAgent {
+		strictHome = true
 		if allowDirectNet {
 			ffe := &ux.FixForwardError{
 				Tool:           "airlock",
@@ -453,10 +653,10 @@ func handleRun(args []string) {
 				WhyOneLiner:    "Untrusted agent frameworks must declare explicit API egress hosts or a loopback keyless proxy.",
 				DeepWhy:        "The untrusted-agent profile enforces WAN=DENY by default and prohibits raw unrestricted outbound sockets so third-party frameworks cannot exfiltrate workspace code or credentials.",
 				References:     []string{"RFC-2026-11-27-70", "OWASP-LLM06"},
-				ExitCode:       1,
+				ExitCode:       ux.ExitUsage,
 			}
-			_ = ffe.Render(os.Stderr, asJSON, showWhy)
-			os.Exit(1)
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
+			return ux.ExitUsage
 		}
 		if len(egressHosts) == 0 && validatedKeylessProxy == "" {
 			airgap = true
@@ -485,10 +685,63 @@ func handleRun(args []string) {
 		}
 	}
 
+	var secretsToLease []string
+	if leaseSecrets != "" {
+		for _, s := range strings.Split(leaseSecrets, ",") {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				secretsToLease = append(secretsToLease, trimmed)
+			}
+		}
+	}
+
+	// Dry-run mode: compile policy, mount table, and key-only env diff with ZERO execs, ZERO writes, and ZERO Locksmith leases.
+	if dryRun {
+		previewOpts := sandbox.Options{
+			WorkspaceRoot:        resolvedWorkspace,
+			WorkingDir:           currentWorkingDir,
+			Profile:              profileName,
+			ConfigPath:           discoveredConfigPath,
+			Airgap:               airgap,
+			AllowDirectNet:       allowDirectNet,
+			AntiLoopback:         antiLoopback,
+			AllowedUnixSockets:   allowedUnixSockets,
+			AllowedLoopbackPorts: allowedLoopbackPorts,
+			AllowedDomains:       extraDomains,
+			AllowEgressHosts:     egressHosts,
+			KeylessProxyAddr:     validatedKeylessProxy,
+			KeepEnv:              keptEnvVars,
+			DenyEnv:              deniedEnvVars,
+			ExtraAllowRead:       extraAllowRead,
+			ExtraAllowWrite:      extraAllowWrite,
+			ExtraDenyRead:        extraDenyRead,
+			ExtraDenyWrite:       extraDenyWrite,
+			StrictHome:           strictHome,
+			VetEnabled:           vetEnabled,
+			VetStrict:            vetStrict,
+			LeasedSecrets:        secretsToLease,
+		}
+		rep, repErr := buildDryRunReport(previewOpts, cmdArgs, os.Environ(), dryRunWarnings)
+		if repErr != nil {
+			fmt.Fprintf(stderr, "airlock: %v\n", repErr)
+			return ux.ExitError
+		}
+		if effectiveJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetEscapeHTML(false)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+			return ux.ExitSuccess
+		}
+		if !quiet {
+			renderDryRunText(stdout, rep)
+		}
+		return ux.ExitSuccess
+	}
+
 	// 3. Open structured audit logger (~/.airlock/audit.log)
 	auditLogger, auditErr := audit.NewDefaultLogger()
-	if auditErr != nil {
-		fmt.Fprintf(os.Stderr, "airlock: warning: failed to open audit log: %v\n", auditErr)
+	if auditErr != nil && !quiet {
+		fmt.Fprintf(stderr, "airlock: warning: failed to open audit log: %v\n", auditErr)
 		auditLogger = nil
 	}
 	if auditLogger != nil {
@@ -515,19 +768,10 @@ func handleRun(args []string) {
 		promptHandler = prompter.PromptDomain
 	}
 
-	redactingStdout := redact.NewWriter(os.Stdout)
+	redactingStdout := redact.NewWriter(stdout)
 	defer func() { _ = redactingStdout.Close() }()
-	redactingStderr := redact.NewWriter(os.Stderr)
+	redactingStderr := redact.NewWriter(stderr)
 	defer func() { _ = redactingStderr.Close() }()
-
-	var secretsToLease []string
-	if leaseSecrets != "" {
-		for _, s := range strings.Split(leaseSecrets, ",") {
-			if trimmed := strings.TrimSpace(s); trimmed != "" {
-				secretsToLease = append(secretsToLease, trimmed)
-			}
-		}
-	}
 
 	opts := sandbox.Options{
 		WorkspaceRoot:        resolvedWorkspace,
@@ -578,8 +822,12 @@ func handleRun(args []string) {
 		var engine sandbox.Engine
 		engine, err = sandbox.NewEngine(opts)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "airlock: initialization error: %v\n", err)
-			os.Exit(1)
+			code := ux.ExitError
+			if errors.Is(err, errors.ErrUnsupported) {
+				code = ux.ExitSandboxDenied
+			}
+			fmt.Fprintf(stderr, "airlock: initialization error: %v\n", err)
+			return code
 		}
 		exitCode, err = engine.Execute(ctx, cmdArgs)
 	}
@@ -602,37 +850,84 @@ func handleRun(args []string) {
 	})
 
 	if err != nil {
-		if asJSON || showWhy || strings.Contains(strings.ToLower(err.Error()), "permission denied") || strings.Contains(strings.ToLower(err.Error()), "operation not permitted") {
+		lowerErr := strings.ToLower(err.Error())
+		if errors.Is(err, exec.ErrNotFound) {
+			exitCode = ux.ExitCommandNotFound
+		} else if strings.Contains(lowerErr, "argus static analysis") {
+			exitCode = ux.ExitPolicyBlocked
+		} else if strings.Contains(lowerErr, "permission denied") || strings.Contains(lowerErr, "operation not permitted") {
+			if exitCode == 0 || exitCode == 1 {
+				exitCode = ux.ExitSandboxDenied
+			}
+		}
+
+		if effectiveJSON || showWhy || strings.Contains(lowerErr, "permission denied") || strings.Contains(lowerErr, "operation not permitted") {
 			ffe := ux.FormatSandboxDenial(cmdArgs[0], resolvedWorkspace, err.Error())
 			ffe.ExitCode = exitCode
-			_ = ffe.Render(os.Stderr, asJSON, showWhy)
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
 		} else {
-			fmt.Fprintf(os.Stderr, "airlock: execution failed: %v\n", err)
+			fmt.Fprintf(stderr, "airlock: execution failed: %v\n", err)
 		}
-		os.Exit(exitCode)
+		return exitCode
 	}
 
-	os.Exit(exitCode)
+	return exitCode
 }
 
-func handleShim(args []string) {
-	if len(args) == 0 {
-		fmt.Println("Usage: airlock shim [install|uninstall|list] [--target <dir>]")
-		return
+func runShim(args []string, stdout, stderr io.Writer) int {
+	usage := `Airlock Shim — Transparent $PATH Package-Manager Confinement Shims
+
+Usage:
+  airlock shim install [--target <dir>] [--json] [-q|--quiet]
+  airlock shim uninstall [--target <dir>] [--json] [-q|--quiet]
+  airlock shim list [--target <dir>] [--json] [-q|--quiet]
+  airlock shim status [--target <dir>] [--json] [-q|--quiet]
+
+Subcommands:
+  install    Install transparent shims into ~/.airlock/bin (or --target)
+  uninstall  Remove Airlock shims from ~/.airlock/bin (or --target)
+  list       List supported tools and shim install status
+  status     Show shim activation summary, $PATH ordering, and shadowing checks`
+
+	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
+		_, _ = fmt.Fprintln(stdout, usage)
+		return ux.ExitSuccess
 	}
 
 	action := args[0]
-	targetDir := ""
+	fs := flag.NewFlagSet("airlock shim "+action, flag.ContinueOnError)
+	targetDir := fs.String("target", "", "Override shim directory (default: ~/.airlock/bin)")
+	asJSON := fs.Bool("json", false, "Output shim result as structured JSON")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
+	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
 
-	for i := 1; i < len(args); i++ {
-		if args[i] == "--target" && i+1 < len(args) {
-			targetDir = args[i+1]
-			i++
+	switch action {
+	case "install", "uninstall", "list", "status":
+		subUsage := fmt.Sprintf("Usage: airlock shim %s [--target <dir>] [--json] [-q|--quiet]", action)
+		if handled, code := parseFlagSet(fs, args[1:], stdout, stderr, subUsage, "airlock shim --help"); handled {
+			return code
 		}
+	default:
+		if strings.HasPrefix(action, "-") {
+			ffe := ux.FormatUnknownFlagError("airlock shim", fmt.Sprintf("flag provided but not defined: %s", action), "airlock shim --help")
+			_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+			return ux.ExitUsage
+		}
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_CLI_USAGE_ERROR",
+			Summary:        fmt.Sprintf("Unknown shim action %q (supported: install, uninstall, list, status)", action),
+			RemediationCmd: "airlock shim --help",
+			WhyOneLiner:    "Use `airlock shim status` to inspect shim installation or `airlock shim install` to activate them.",
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+		return ux.ExitUsage
 	}
 
+	effectiveJSON := isJSONOutput(*asJSON)
 	mgr := shim.NewManager()
-	effectiveDir := targetDir
+	effectiveDir := *targetDir
 	if effectiveDir == "" {
 		if def, err := mgr.DefaultShimDir(); err == nil {
 			effectiveDir = def
@@ -641,71 +936,366 @@ func handleShim(args []string) {
 
 	switch action {
 	case "install":
-		installed, err := mgr.Install(targetDir)
+		installed, err := mgr.Install(*targetDir)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "airlock: failed to install shims: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "airlock: failed to install shims: %v\n", err)
+			return ux.ExitError
 		}
-		fmt.Printf("Airlock: successfully installed %d transparent shims in %s\n", len(installed), effectiveDir)
-		for _, tool := range installed {
-			fmt.Printf("  -> %s\n", tool)
+		if effectiveJSON {
+			payload := struct {
+				ShimDir   string   `json:"shim_dir"`
+				Installed []string `json:"installed"`
+				Count     int      `json:"count"`
+			}{
+				ShimDir:   effectiveDir,
+				Installed: installed,
+				Count:     len(installed),
+			}
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(payload)
+			return ux.ExitSuccess
 		}
-		fmt.Println("\nTo activate, ensure the shim directory is at the front of your $PATH:")
-		fmt.Printf("  export PATH=\"%s:$PATH\"\n", effectiveDir)
+		if !*quiet {
+			_, _ = fmt.Fprintf(stdout, "Airlock: successfully installed %d transparent shims in %s\n", len(installed), effectiveDir)
+			for _, tool := range installed {
+				_, _ = fmt.Fprintf(stdout, "  -> %s\n", tool)
+			}
+			_, _ = fmt.Fprintln(stdout, "\nTo activate, ensure the shim directory is at the front of your $PATH:")
+			_, _ = fmt.Fprintf(stdout, "  export PATH=\"%s:$PATH\"\n", effectiveDir)
+		}
+		return ux.ExitSuccess
+
 	case "uninstall":
-		err := mgr.Uninstall(targetDir)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "airlock: failed to uninstall shims: %v\n", err)
-			os.Exit(1)
+		if err := mgr.Uninstall(*targetDir); err != nil {
+			fmt.Fprintf(stderr, "airlock: failed to uninstall shims: %v\n", err)
+			return ux.ExitError
 		}
-		fmt.Printf("Airlock: successfully removed shims from %s\n", effectiveDir)
+		if effectiveJSON {
+			payload := struct {
+				ShimDir string `json:"shim_dir"`
+				Removed bool   `json:"removed"`
+			}{
+				ShimDir: effectiveDir,
+				Removed: true,
+			}
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(payload)
+			return ux.ExitSuccess
+		}
+		if !*quiet {
+			_, _ = fmt.Fprintf(stdout, "Airlock: successfully removed shims from %s\n", effectiveDir)
+		}
+		return ux.ExitSuccess
+
 	case "list":
-		shims, err := mgr.List(targetDir)
+		shims, err := mgr.List(*targetDir)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "airlock: failed to list shims: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "airlock: failed to list shims: %v\n", err)
+			return ux.ExitError
 		}
-		fmt.Printf("Airlock Shims (%s):\n", effectiveDir)
+		if effectiveJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(shims)
+			return ux.ExitSuccess
+		}
+		if !*quiet {
+			_, _ = fmt.Fprintf(stdout, "Airlock Shims (%s):\n", effectiveDir)
+		}
 		for _, s := range shims {
+			if *quiet {
+				if s.Installed {
+					_, _ = fmt.Fprintln(stdout, s.Tool)
+				}
+				continue
+			}
 			status := "[not installed]"
 			if s.Installed {
 				status = "[active]"
 			}
-			fmt.Printf("  • %-10s %s\n", s.Tool, status)
+			_, _ = fmt.Fprintf(stdout, "  • %-10s %s\n", s.Tool, status)
 		}
+		return ux.ExitSuccess
+
+	case "status":
+		shims, err := mgr.List(*targetDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "airlock: failed to inspect shims: %v\n", err)
+			return ux.ExitError
+		}
+		pathEnv := os.Getenv("PATH")
+		cleanShimDir := filepath.Clean(effectiveDir)
+		inPath := false
+		inPathFront := false
+		for i, entry := range filepath.SplitList(pathEnv) {
+			if filepath.Clean(entry) == cleanShimDir {
+				inPath = true
+				if i == 0 {
+					inPathFront = true
+				}
+				break
+			}
+		}
+
+		activeCount := 0
+		var missingHost []string
+		for _, s := range shims {
+			if s.Installed {
+				activeCount++
+				if s.TargetHostBinary == "" {
+					missingHost = append(missingHost, s.Tool)
+				}
+			}
+		}
+		if missingHost == nil {
+			missingHost = []string{}
+		}
+
+		airlockShadow := false
+		binName := "airlock"
+		if runtime.GOOS == "windows" {
+			binName += ".exe"
+		}
+		if info, statErr := os.Stat(filepath.Join(effectiveDir, binName)); statErr == nil && !info.IsDir() {
+			airlockShadow = true
+		}
+
+		report := struct {
+			ShimDir          string            `json:"shim_dir"`
+			InPath           bool              `json:"in_path"`
+			InPathFront      bool              `json:"in_path_front"`
+			SupportedCount   int               `json:"supported_count"`
+			InstalledCount   int               `json:"installed_count"`
+			MissingHostTools []string          `json:"missing_host_tools"`
+			AirlockShadowed  bool              `json:"airlock_shadowed"`
+			Shims            []shim.ShimStatus `json:"shims"`
+		}{
+			ShimDir:          effectiveDir,
+			InPath:           inPath,
+			InPathFront:      inPathFront,
+			SupportedCount:   len(shims),
+			InstalledCount:   activeCount,
+			MissingHostTools: missingHost,
+			AirlockShadowed:  airlockShadow,
+			Shims:            shims,
+		}
+
+		if effectiveJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(report)
+			return ux.ExitSuccess
+		}
+
+		if *quiet {
+			_, _ = fmt.Fprintf(stdout, "installed=%d/%d in_path=%v\n", activeCount, len(shims), inPath)
+			return ux.ExitSuccess
+		}
+
+		_, _ = fmt.Fprintf(stdout, "Airlock Shim Status (%s)\n", effectiveDir)
+		_, _ = fmt.Fprintf(stdout, "  Installed:      %d / %d supported tools\n", activeCount, len(shims))
+		pathState := "no (add `export PATH=\"" + effectiveDir + ":$PATH\"`)"
+		if inPath {
+			if inPathFront {
+				pathState = "yes (first in $PATH)"
+			} else {
+				pathState = "yes (in $PATH)"
+			}
+		}
+		_, _ = fmt.Fprintf(stdout, "  Active in PATH: %s\n", pathState)
+		if airlockShadow {
+			_, _ = fmt.Fprintf(stdout, "  Warning:        found %s inside shim dir (shadows package-manager upgrades)\n", binName)
+		}
+		if len(missingHost) > 0 {
+			_, _ = fmt.Fprintf(stdout, "  Missing host:   %s\n", strings.Join(missingHost, ", "))
+		}
+		return ux.ExitSuccess
+	}
+	return ux.ExitSuccess
+}
+
+func runProfile(args []string, stdout, stderr io.Writer) int {
+	usage := `Airlock Profile — Execution Profile Catalog & Policy Inspector
+
+Usage:
+  airlock profile list [--json] [-q|--quiet]
+  airlock profile show <name> [--json] [-q|--quiet]
+
+Subcommands:
+  list  List all built-in execution profiles synced from pkg/profile
+  show  Inspect resolved network, filesystem, and vetting rules for a specific profile`
+
+	if len(args) == 0 {
+		return runProfileList(nil, stdout, stderr)
+	}
+
+	first := args[0]
+	switch first {
+	case "help", "-h", "--help":
+		_, _ = fmt.Fprintln(stdout, usage)
+		return ux.ExitSuccess
+	case "list":
+		return runProfileList(args[1:], stdout, stderr)
+	case "show":
+		return runProfileShow(args[1:], stdout, stderr)
 	default:
-		fmt.Fprintf(os.Stderr, "airlock: unknown shim action %q\n", action)
-		os.Exit(1)
+		if strings.HasPrefix(first, "-") {
+			// Allow `airlock profile --json` or `airlock profile --quiet` as shorthand for `profile list`
+			return runProfileList(args, stdout, stderr)
+		}
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_CLI_USAGE_ERROR",
+			Summary:        fmt.Sprintf("Unknown profile action %q (supported: list, show)", first),
+			RemediationCmd: "airlock profile --help",
+			WhyOneLiner:    "Use `airlock profile list` to browse profiles or `airlock profile show <name>` to inspect one.",
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+		return ux.ExitUsage
 	}
 }
 
-func handleMCP(args []string) {
-	if len(args) > 0 && args[0] == "wrap" {
-		handleMCPWrap(args[1:])
-		return
+func runProfileList(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("airlock profile list", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Output profile catalog as structured JSON")
+	quiet := fs.Bool("quiet", false, "Print profile names only (one per line)")
+	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
+
+	usage := "Usage: airlock profile list [--json] [-q|--quiet]\n\nList all built-in execution profiles synced directly from pkg/profile."
+	if handled, code := parseFlagSet(fs, args, stdout, stderr, usage, "airlock profile list --help"); handled {
+		return code
 	}
-	server := mcp.NewServer(os.Stdin, os.Stdout, mcp.WithVersion(version.Version))
-	if err := server.Serve(context.Background()); err != nil {
-		fmt.Fprintf(os.Stderr, "airlock mcp: server error: %v\n", err)
-		os.Exit(1)
+
+	catalog := ux.ProfileCatalog()
+	if isJSONOutput(*asJSON) {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(catalog)
+		return ux.ExitSuccess
 	}
+
+	if *quiet {
+		for _, p := range catalog {
+			if p.DeprecatedAliasOf != "" {
+				continue
+			}
+			_, _ = fmt.Fprintln(stdout, p.Name)
+		}
+		return ux.ExitSuccess
+	}
+
+	_, _ = fmt.Fprintln(stdout, "Airlock Execution Profiles:")
+	_, _ = fmt.Fprintf(stdout, "  %-17s %-11s %-10s %s\n", "PROFILE", "STRICT-HOME", "VET-STRICT", "SUMMARY")
+	_, _ = fmt.Fprintf(stdout, "  %-17s %-11s %-10s %s\n", "-----------------", "-----------", "----------", "----------------------------------------")
+	for _, p := range catalog {
+		if p.DeprecatedAliasOf != "" {
+			continue
+		}
+		sh := "no"
+		if p.StrictHome {
+			sh = "yes"
+		}
+		vs := "no"
+		if p.VetStrict {
+			vs = "yes"
+		}
+		_, _ = fmt.Fprintf(stdout, "  %-17s %-11s %-10s %s\n", p.Name, sh, vs, p.Summary)
+	}
+	_, _ = fmt.Fprintln(stdout, "\nDeprecated aliases:")
+	for _, p := range catalog {
+		if p.DeprecatedAliasOf != "" {
+			_, _ = fmt.Fprintf(stdout, "  %-17s -> %s (%s)\n", p.Name, p.DeprecatedAliasOf, p.Summary)
+		}
+	}
+	_, _ = fmt.Fprintln(stdout, "\nRun `airlock profile show <name>` to inspect full network/filesystem rules, or `airlock explain profiles --why` for a decision guide.")
+	return ux.ExitSuccess
 }
 
-func handleProfile(args []string) {
-	if len(args) > 0 && args[0] != "list" && !strings.HasPrefix(args[0], "-") {
-		fmt.Fprintf(os.Stderr, "airlock: unknown profile action %q (supported: list)\n", args[0])
-		os.Exit(1)
+func runProfileShow(args []string, stdout, stderr io.Writer) int {
+	// Separate positional profile name from flags so both `profile show strict --json` and `profile show --json strict` work.
+	var flagArgs []string
+	var posArgs []string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+		} else {
+			posArgs = append(posArgs, a)
+		}
 	}
 
-	fmt.Println("Airlock Execution Profiles:")
-	fmt.Println("  standard     Baseline hardened sandbox for modern language runtimes (Go, Rust, Node, Python)")
-	fmt.Println("  agent        Autonomous coding assistants with anti-loopback and model API egress")
-	fmt.Println("  dev-agent       Autonomous coding agents with host credential masking (SSH, AWS, GPG, GitHub CLI)")
-	fmt.Println("  untrusted-agent Strict confinement for third-party agent frameworks (immutable PATH, SSH/rc lock, WAN=DENY)")
-	fmt.Println("  mcp-gateway  Model Context Protocol gateways with anti-loopback and credential isolation")
-	fmt.Println("  web-worker   Web application runtimes defended against webshell execution (AntiFox defense)")
-	fmt.Println("  strict       Strict pre-execution vetting and minimal filesystem mutations")
-	fmt.Println("  airgap       Total offline isolation (denies all outbound network traffic)")
-	fmt.Println("  anti-loopback Hardened anti-loopback confinement blocking host localhost probing (CVE-2026-25253)")
-	fmt.Println("  default      Default Airlock workstation sandbox")
+	fs := flag.NewFlagSet("airlock profile show", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Output profile specification as structured JSON")
+	quiet := fs.Bool("quiet", false, "Print compact one-line profile summary")
+	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
+
+	usage := fmt.Sprintf("Usage: airlock profile show <name> [--json] [-q|--quiet]\n\nInspect resolved rules for an Airlock execution profile (%s).", ux.ProfileNamesCSV())
+	if handled, code := parseFlagSet(fs, flagArgs, stdout, stderr, usage, "airlock profile show --help"); handled {
+		return code
+	}
+
+	effectiveJSON := isJSONOutput(*asJSON)
+
+	if len(posArgs) == 0 {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_CLI_USAGE_ERROR",
+			Summary:        "Missing profile name for `airlock profile show <name>`",
+			RemediationCmd: "airlock profile list",
+			WhyOneLiner:    fmt.Sprintf("Available profiles: %s.", ux.ProfileNamesCSV()),
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, effectiveJSON, false)
+		return ux.ExitUsage
+	}
+
+	info, ok := profile.Lookup(posArgs[0])
+	if !ok {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_UNKNOWN_PROFILE",
+			Summary:        fmt.Sprintf("Unknown execution profile %q", posArgs[0]),
+			RemediationCmd: "airlock profile list",
+			WhyOneLiner:    fmt.Sprintf("Available profiles: %s.", ux.ProfileNamesCSV()),
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, effectiveJSON, false)
+		return ux.ExitUsage
+	}
+
+	if effectiveJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(info)
+		return ux.ExitSuccess
+	}
+
+	if *quiet {
+		_, _ = fmt.Fprintf(stdout, "%s: strict_home=%v vet_strict=%v airgap=%v anti_loopback=%v\n",
+			info.Name, info.StrictHome, info.VetStrict, info.Airgap, info.AntiLoopback)
+		return ux.ExitSuccess
+	}
+
+	_, _ = fmt.Fprintf(stdout, "Airlock Profile: %s\n", info.Name)
+	_, _ = fmt.Fprintln(stdout, strings.Repeat("=", 17+len(info.Name)))
+	if info.DeprecatedAliasOf != "" {
+		_, _ = fmt.Fprintf(stdout, "Notice:          Deprecated alias for %q\n", info.DeprecatedAliasOf)
+	}
+	_, _ = fmt.Fprintf(stdout, "Summary:         %s\n", info.Summary)
+	_, _ = fmt.Fprintf(stdout, "Use When:        %s\n", info.UseWhen)
+	_, _ = fmt.Fprintf(stdout, "Network:         %s (airgap=%v, anti_loopback=%v)\n", info.NetworkPosture, info.Airgap, info.AntiLoopback)
+	_, _ = fmt.Fprintf(stdout, "$HOME Posture:   strict_home=%v\n", info.StrictHome)
+	_, _ = fmt.Fprintf(stdout, "Pre-Exec Vet:    vet_strict=%v\n", info.VetStrict)
+	if len(info.AllowedDomains) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Allowed Domains (%d): %s\n", len(info.AllowedDomains), strings.Join(info.AllowedDomains, ", "))
+	} else {
+		_, _ = fmt.Fprintln(stdout, "Allowed Domains: (none by default)")
+	}
+	if len(info.DenyRead) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Explicit Deny Read (%d): %s\n", len(info.DenyRead), strings.Join(info.DenyRead, ", "))
+	}
+	_, _ = fmt.Fprintf(stdout, "\nPreview compiled kernel rules: airlock run --profile %s --dry-run -- true\n", info.Name)
+	return ux.ExitSuccess
 }

@@ -64,8 +64,12 @@ func (e *FixForwardError) Render(w io.Writer, asJSON bool, showWhy bool) error {
 	why := sanitizeSingleLine(e.WhyOneLiner)
 	deepWhy := strings.TrimSpace(sanitizeTerminalText(e.DeepWhy))
 
-	// Line 1: calm summary
-	if _, err := fmt.Fprintf(w, "⚠ %s: %s\n", tool, summary); err != nil {
+	// Line 1: calm summary (no warning chrome on informational exit=0 output)
+	prefix := "⚠ "
+	if e.ExitCode == 0 {
+		prefix = ""
+	}
+	if _, err := fmt.Fprintf(w, "%s%s: %s\n", prefix, tool, summary); err != nil {
 		return err
 	}
 
@@ -82,7 +86,7 @@ func (e *FixForwardError) Render(w io.Writer, asJSON bool, showWhy bool) error {
 		if !showWhy && deepWhy != "" {
 			codeArg := sanitizeSingleLine(strings.ToLower(e.Code))
 			hint := fmt.Sprintf("re-run with --why or `%s explain %s` for details", tool, codeArg)
-			if codeArg == "" {
+			if e.ExitCode == 0 || codeArg == "" || strings.HasPrefix(codeArg, "airlock_explain_") {
 				hint = "re-run with --why for details"
 			}
 			if whyLine != "" {
@@ -155,7 +159,16 @@ func FormatSandboxDenial(tool, targetPath, reason string) *FixForwardError {
 	default:
 		deepParts = append(deepParts,
 			"Airlock enforces default-deny confinement using native OS primitives (macOS Seatbelt / Linux Landlock + seccomp) with zero VM overhead.",
-			"If this access is legitimately required for your build, declare a minimal read/write allowlist entry in airlock.yaml and run `airlock config validate`.")
+			"If this access is legitimately required for your build, preview the compiled policy with `airlock run --dry-run -- <cmd>` or add a minimal read-only allowlist entry to .airlock.yaml:")
+		yamlPath := "<path-required-by-toolchain>"
+		if isSafeYAMLAllowlistPath(cleanTarget) {
+			yamlPath = cleanTarget
+		}
+		deepParts = append(deepParts,
+			"  filesystem:",
+			"    allow_read:",
+			fmt.Sprintf("      - %q", yamlPath),
+			"Then validate with `airlock config validate`. (Host secret paths like ~/.ssh, ~/.aws, and ~/.locksmith are always rejected by guardrails.)")
 	}
 
 	return &FixForwardError{
@@ -166,8 +179,24 @@ func FormatSandboxDenial(tool, targetPath, reason string) *FixForwardError {
 		WhyOneLiner:    whyOneLiner,
 		DeepWhy:        strings.Join(deepParts, "\n"),
 		References:     []string{"OWASP-LLM06", "CWE-250", "CWE-732"},
-		ExitCode:       1,
+		ExitCode:       ExitSandboxDenied,
 	}
+}
+
+func isSafeYAMLAllowlistPath(p string) bool {
+	if p == "" || p == "protected host path" || len(p) > 200 {
+		return false
+	}
+	if strings.ContainsAny(p, ";|&$()`<>'\"\\*?[]{}\r\n\t \x00") || strings.Contains(p, "..") {
+		return false
+	}
+	lower := strings.ToLower(p)
+	for _, forbidden := range []string{".ssh", ".aws", ".gnupg", ".kube", ".locksmith", ".docker", "keychain", ".env", "docker.sock", ".git"} {
+		if strings.Contains(lower, forbidden) {
+			return false
+		}
+	}
+	return strings.HasPrefix(p, "/") || strings.HasPrefix(p, "~/")
 }
 
 func classifyDenialAction(reason string) string {

@@ -4,6 +4,7 @@ package doctor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -26,9 +27,11 @@ import (
 type Status string
 
 const (
-	StatusPass Status = "PASS"
-	StatusWarn Status = "WARN"
-	StatusFail Status = "FAIL"
+	StatusPass     Status = "PASS"
+	StatusConfined Status = "CONFINED"
+	StatusSkipped  Status = "SKIPPED"
+	StatusWarn     Status = "WARN"
+	StatusFail     Status = "FAIL"
 )
 
 // CheckResult represents the outcome of an individual diagnostic check.
@@ -38,31 +41,87 @@ type CheckResult struct {
 	Status         Status `json:"status"`
 	Title          string `json:"title"`
 	Details        string `json:"details,omitempty"`
+	WhyDetails     string `json:"why_details,omitempty"`
 	Recommendation string `json:"recommendation,omitempty"`
+}
+
+// PostureSummary summarizes the active workstation confinement posture (Protected vs. Unprotected $HOME).
+type PostureSummary struct {
+	KernelBackend     string   `json:"kernel_backend"`
+	NestedSandbox     bool     `json:"nested_sandbox"`
+	HomeMode          string   `json:"home_mode"`
+	StrictHomeActive  bool     `json:"strict_home_active"`
+	ProtectedPaths    []string `json:"protected_paths"`
+	UnprotectedNotice string   `json:"unprotected_notice"`
+	ActiveShims       []string `json:"active_shims"`
+	ShimsInPath       bool     `json:"shims_in_path"`
 }
 
 // Report aggregates all diagnostic checks performed across the system.
 type Report struct {
-	Timestamp     time.Time     `json:"timestamp"`
-	Platform      string        `json:"platform"`
-	WorkspaceRoot string        `json:"workspace_root"`
-	Healthy       bool          `json:"healthy"`
-	Passed        int           `json:"passed"`
-	Warnings      int           `json:"warnings"`
-	Failures      int           `json:"failures"`
-	Results       []CheckResult `json:"results"`
-	FixReport     *FixReport    `json:"fix_report,omitempty"`
+	Timestamp      time.Time       `json:"timestamp"`
+	Platform       string          `json:"platform"`
+	WorkspaceRoot  string          `json:"workspace_root"`
+	Healthy        bool            `json:"healthy"`
+	NestedSandbox  bool            `json:"nested_sandbox"`
+	Passed         int             `json:"passed"`
+	Confined       int             `json:"confined"`
+	Skipped        int             `json:"skipped"`
+	Warnings       int             `json:"warnings"`
+	Failures       int             `json:"failures"`
+	PostureSummary *PostureSummary `json:"posture_summary,omitempty"`
+	Results        []CheckResult   `json:"results"`
+	FixReport      *FixReport      `json:"fix_report,omitempty"`
 }
 
 // Options configures the doctor diagnostic engine.
 type Options struct {
-	WorkspaceRoot string
-	HomeDir       string
-	ScratchBase   string
-	PathEnv       string
-	ShimDir       string
-	GOOS          string
-	GOARCH        string
+	WorkspaceRoot  string
+	HomeDir        string
+	ScratchBase    string
+	PathEnv        string
+	ShimDir        string
+	GOOS           string
+	GOARCH         string
+	NestedOverride *bool // Optional test override for nested sandbox classification
+}
+
+// detectNestedSandbox determines whether doctor is executing inside an already-confined sandbox.
+// NOTE: This classification ONLY informs doctor reporting (StatusConfined); it NEVER weakens
+// or bypasses airlock run/exec kernel enforcement.
+func detectNestedSandbox(ctx context.Context, opts Options) (bool, string) {
+	if opts.NestedOverride != nil {
+		if *opts.NestedOverride {
+			return true, "nested sandbox mode detected"
+		}
+		return false, ""
+	}
+	if os.Getenv("AIRLOCK_ACTIVE") == "1" || os.Getenv("__AIRLOCK_ACTIVE") == "1" {
+		return true, "AIRLOCK_ACTIVE environment signal detected"
+	}
+	if opts.GOOS == "darwin" && runtime.GOOS == "darwin" {
+		if execPath, err := exec.LookPath("sandbox-exec"); err == nil {
+			probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(probeCtx, execPath, "-p", "(version 1)(allow default)", "/usr/bin/true")
+			if err := cmd.Run(); err != nil {
+				return true, "active macOS Seatbelt confinement detected (nested sandbox-exec blocked by kernel)"
+			}
+		}
+	}
+	if opts.GOOS == "linux" && runtime.GOOS == "linux" {
+		if data, err := os.ReadFile("/proc/self/status"); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.HasPrefix(line, "Seccomp:") {
+					val := strings.TrimSpace(strings.TrimPrefix(line, "Seccomp:"))
+					if val != "" && val != "0" {
+						return true, "active Linux Seccomp confinement detected"
+					}
+				}
+			}
+		}
+	}
+	return false, ""
 }
 
 // RunAllChecks executes all system diagnostic checks for the given workspace root.
@@ -94,10 +153,14 @@ func RunChecks(ctx context.Context, opts Options) (*Report, error) {
 		opts.GOARCH = runtime.GOARCH
 	}
 
+	nested, _ := detectNestedSandbox(ctx, opts)
+	opts.NestedOverride = &nested
+
 	report := &Report{
 		Timestamp:     time.Now().UTC(),
 		Platform:      fmt.Sprintf("%s/%s", opts.GOOS, opts.GOARCH),
 		WorkspaceRoot: opts.WorkspaceRoot,
+		NestedSandbox: nested,
 		Results:       make([]CheckResult, 0),
 	}
 
@@ -111,16 +174,24 @@ func RunChecks(ctx context.Context, opts Options) (*Report, error) {
 	report.Results = append(report.Results, CheckNetworkProxy(ctx, opts)...)
 
 	// 4. Toolchain Shims
-	report.Results = append(report.Results, CheckToolchainShims(ctx, opts)...)
+	shimResults := CheckToolchainShims(ctx, opts)
+	report.Results = append(report.Results, shimResults...)
 
 	// 5. Declarative Configuration
 	report.Results = append(report.Results, CheckDeclarativeConfig(ctx, opts)...)
+
+	// 6. Build Protected vs. Unprotected $HOME Posture Summary
+	report.PostureSummary = buildPostureSummary(opts, nested, shimResults)
 
 	// Aggregate status counts
 	for _, res := range report.Results {
 		switch res.Status {
 		case StatusPass:
 			report.Passed++
+		case StatusConfined:
+			report.Confined++
+		case StatusSkipped:
+			report.Skipped++
 		case StatusWarn:
 			report.Warnings++
 		case StatusFail:
@@ -133,9 +204,74 @@ func RunChecks(ctx context.Context, opts Options) (*Report, error) {
 	return report, nil
 }
 
+func buildPostureSummary(opts Options, nested bool, shimResults []CheckResult) *PostureSummary {
+	backend := "Unknown"
+	switch opts.GOOS {
+	case "darwin":
+		backend = "macOS Seatbelt (sandbox-exec)"
+	case "linux":
+		backend = "Linux Bubblewrap + Landlock LSM + Seccomp-BPF"
+	case "windows":
+		backend = "Windows Job Objects"
+	}
+
+	strictHome := false
+	if opts.WorkspaceRoot != "" {
+		if _, cfg, err := config.DiscoverConfig(opts.WorkspaceRoot); err == nil && cfg != nil && cfg.Filesystem.StrictHome {
+			strictHome = true
+		}
+	}
+
+	homeMode := "denylist (default; add --strict-home or --profile strict/untrusted-agent for allowlist)"
+	unprotectedNotice := "Non-secret $HOME files remain readable unless --strict-home or --profile strict/untrusted-agent is used."
+	if strictHome {
+		homeMode = "strict-home allowlist (workspace config enables filesystem.strict_home: true)"
+		unprotectedNotice = "$HOME is default-deny; only active workspace, scratch, and curated read-only toolchain caches are readable."
+	}
+
+	shimsInPath := false
+	for _, r := range shimResults {
+		if r.ID == "shims-path-configured" && r.Status == StatusPass {
+			shimsInPath = true
+		}
+	}
+
+	shimDir := opts.ShimDir
+	if shimDir == "" && opts.HomeDir != "" {
+		shimDir = filepath.Join(opts.HomeDir, ".airlock", "bin")
+	}
+	var activeShims []string
+	if shims, err := shim.NewManager().ListWithPath(shimDir, opts.PathEnv); err == nil {
+		for _, s := range shims {
+			if s.Installed {
+				activeShims = append(activeShims, s.Tool)
+			}
+		}
+	}
+	if activeShims == nil {
+		activeShims = []string{}
+	}
+
+	return &PostureSummary{
+		KernelBackend:    backend,
+		NestedSandbox:    nested,
+		HomeMode:         homeMode,
+		StrictHomeActive: strictHome,
+		ProtectedPaths: []string{
+			"~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.locksmith",
+			"~/.config/gh", "~/.config/gcloud", "Keychains & browser stores",
+			"shell histories/rc", ".env*", ".git/hooks",
+		},
+		UnprotectedNotice: unprotectedNotice,
+		ActiveShims:       activeShims,
+		ShimsInPath:       shimsInPath,
+	}
+}
+
 // CheckPlatformSandbox evaluates platform-specific sandbox primitives.
 func CheckPlatformSandbox(ctx context.Context, opts Options) []CheckResult {
 	var results []CheckResult
+	nested, nestedReason := detectNestedSandbox(ctx, opts)
 
 	switch opts.GOOS {
 	case "darwin":
@@ -162,13 +298,17 @@ func CheckPlatformSandbox(ctx context.Context, opts Options) []CheckResult {
 
 		// 2. Check Seatbelt Profile Compilation via pkg/seatbelt
 		gen := seatbelt.NewGenerator()
+		probeWS := opts.WorkspaceRoot
+		if probeWS == "" {
+			probeWS = os.TempDir()
+		}
 		sbParams := seatbelt.Params{
 			UserHome:      opts.HomeDir,
-			WorkspaceRoot: opts.WorkspaceRoot,
+			WorkspaceRoot: probeWS,
 			ScratchDir:    "/tmp",
 			Airgap:        true,
 		}
-		profile, err := gen.Generate(sbParams)
+		profileStr, err := gen.Generate(sbParams)
 		if err != nil {
 			results = append(results, CheckResult{
 				ID:             "sandbox-seatbelt-profile",
@@ -178,7 +318,7 @@ func CheckPlatformSandbox(ctx context.Context, opts Options) []CheckResult {
 				Details:        fmt.Sprintf("Failed to synthesize Seatbelt SBPL profile: %v", err),
 				Recommendation: "Check Seatbelt generator template and workspace path formatting.",
 			})
-		} else if !strings.Contains(profile, "(version 1)") || !strings.Contains(profile, "(deny default)") {
+		} else if !strings.Contains(profileStr, "(version 1)") || !strings.Contains(profileStr, "(deny default)") {
 			results = append(results, CheckResult{
 				ID:             "sandbox-seatbelt-profile",
 				Category:       "Platform Sandbox Primitives",
@@ -198,24 +338,51 @@ func CheckPlatformSandbox(ctx context.Context, opts Options) []CheckResult {
 
 			// 3. Check macOS Trust Settings & Certificate Verification Viability (F2 / F5)
 			if execPath != "" {
-				trustCmd := exec.CommandContext(ctx, execPath, "-p", profile, "security", "trust-settings-export", "/dev/null")
-				if trustErr := trustCmd.Run(); trustErr != nil {
+				if nested {
 					results = append(results, CheckResult{
-						ID:             "sandbox-system-trust",
-						Category:       "Platform Sandbox Primitives",
-						Status:         StatusWarn,
-						Title:          "macOS System Trust Settings Access",
-						Details:        fmt.Sprintf("Trust settings evaluation inside sandbox failed: %v", trustErr),
-						Recommendation: "Ensure com.apple.trustd.agent Mach lookup is permitted in Seatbelt policy.",
+						ID:         "sandbox-system-trust",
+						Category:   "Platform Sandbox Primitives",
+						Status:     StatusConfined,
+						Title:      "macOS System Trust Settings Access",
+						Details:    "Nested sandbox active; inner Seatbelt probe skipped (host confinement is already enforcing)",
+						WhyDetails: fmt.Sprintf("Detected nested sandbox (%s). macOS XNU forbids nested sandbox_apply (exit 71); run `airlock doctor` from your unconfined host shell to exercise the com.apple.trustd.agent Mach probe.", nestedReason),
 					})
 				} else {
-					results = append(results, CheckResult{
-						ID:       "sandbox-system-trust",
-						Category: "Platform Sandbox Primitives",
-						Status:   StatusPass,
-						Title:    "macOS System Trust Settings Access",
-						Details:  "System trust settings evaluation inside sandbox verified",
-					})
+					probeArgs, argErr := seatbelt.SandboxExecArgs(probeWS, "/tmp", profileStr, []string{"security", "trust-settings-export", "/dev/null"})
+					if argErr != nil {
+						probeArgs = []string{"-p", profileStr, "security", "trust-settings-export", "/dev/null"}
+					}
+					trustCmd := exec.CommandContext(ctx, execPath, probeArgs...)
+					if trustErr := trustCmd.Run(); trustErr != nil {
+						if isExitCode(trustErr, 71) {
+							results = append(results, CheckResult{
+								ID:         "sandbox-system-trust",
+								Category:   "Platform Sandbox Primitives",
+								Status:     StatusConfined,
+								Title:      "macOS System Trust Settings Access",
+								Details:    "Nested sandbox active; inner Seatbelt probe skipped (host confinement is already enforcing)",
+								WhyDetails: fmt.Sprintf("sandbox-exec returned exit status 71 (%v), indicating an outer macOS Seatbelt sandbox is already active. Built-in SBPL permits com.apple.trustd.agent on unconfined hosts.", trustErr),
+							})
+						} else {
+							results = append(results, CheckResult{
+								ID:             "sandbox-system-trust",
+								Category:       "Platform Sandbox Primitives",
+								Status:         StatusWarn,
+								Title:          "macOS System Trust Settings Access",
+								Details:        "macOS certificate trust probe did not complete inside sandbox (re-run with --why for Mach/SBPL details)",
+								WhyDetails:     fmt.Sprintf("Probe error: %v. Built-in probe profile allows com.apple.trustd.agent and com.apple.trustd Mach lookups; Airlock also injects SSL_CERT_FILE=/etc/ssl/cert.pem and GODEBUG=x509usefallbackroots=1 for sandboxed TLS.", trustErr),
+								Recommendation: "Run `airlock doctor --why` for details; TLS verification falls back safely to /etc/ssl/cert.pem.",
+							})
+						}
+					} else {
+						results = append(results, CheckResult{
+							ID:       "sandbox-system-trust",
+							Category: "Platform Sandbox Primitives",
+							Status:   StatusPass,
+							Title:    "macOS System Trust Settings Access",
+							Details:  "System trust settings evaluation inside sandbox verified",
+						})
+					}
 				}
 			}
 		}
@@ -267,27 +434,38 @@ func CheckPlatformSandbox(ctx context.Context, opts Options) []CheckResult {
 		} else {
 			// If sysctl file doesn't exist, try testing bwrap capability if available
 			if bwrapPath != "" {
-				cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				cmd := exec.CommandContext(cmdCtx, bwrapPath, "--unshare-user", "--", "true")
-				if err := cmd.Run(); err != nil {
-					cancel()
+				if nested {
 					results = append(results, CheckResult{
-						ID:             "sandbox-userns",
-						Category:       "Platform Sandbox Primitives",
-						Status:         StatusFail,
-						Title:          "Linux unprivileged user namespaces",
-						Details:        fmt.Sprintf("User namespace dry-run test failed: %v", err),
-						Recommendation: "Ensure host kernel allows unprivileged user namespaces for non-root users.",
+						ID:         "sandbox-userns",
+						Category:   "Platform Sandbox Primitives",
+						Status:     StatusConfined,
+						Title:      "Linux unprivileged user namespaces",
+						Details:    "Nested sandbox active; inner bwrap user-namespace probe skipped",
+						WhyDetails: fmt.Sprintf("Detected nested sandbox (%s); run `airlock doctor` outside the sandbox to probe CLONE_NEWUSER.", nestedReason),
 					})
 				} else {
-					cancel()
-					results = append(results, CheckResult{
-						ID:       "sandbox-userns",
-						Category: "Platform Sandbox Primitives",
-						Status:   StatusPass,
-						Title:    "Linux unprivileged user namespaces",
-						Details:  "Unprivileged user namespaces verified operational via bwrap dry-run",
-					})
+					cmdCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+					cmd := exec.CommandContext(cmdCtx, bwrapPath, "--unshare-user", "--", "true")
+					if err := cmd.Run(); err != nil {
+						cancel()
+						results = append(results, CheckResult{
+							ID:             "sandbox-userns",
+							Category:       "Platform Sandbox Primitives",
+							Status:         StatusFail,
+							Title:          "Linux unprivileged user namespaces",
+							Details:        fmt.Sprintf("User namespace dry-run test failed: %v", err),
+							Recommendation: "Ensure host kernel allows unprivileged user namespaces for non-root users.",
+						})
+					} else {
+						cancel()
+						results = append(results, CheckResult{
+							ID:       "sandbox-userns",
+							Category: "Platform Sandbox Primitives",
+							Status:   StatusPass,
+							Title:    "Linux unprivileged user namespaces",
+							Details:  "Unprivileged user namespaces verified operational via bwrap dry-run",
+						})
+					}
 				}
 			} else {
 				results = append(results, CheckResult{
@@ -416,9 +594,9 @@ func CheckStoragePermissions(ctx context.Context, opts Options) []CheckResult {
 				return CheckResult{
 					ID:       id,
 					Category: "Storage & Permissions",
-					Status:   StatusPass,
+					Status:   StatusSkipped,
 					Title:    title,
-					Details:  fmt.Sprintf("%s does not exist yet (will be populated on tool run)", target),
+					Details:  fmt.Sprintf("%s not present (optional toolchain cache not installed)", target),
 				}
 			}
 			return CheckResult{
@@ -470,7 +648,9 @@ func CheckStoragePermissions(ctx context.Context, opts Options) []CheckResult {
 	}
 	results = append(results, checkCacheDir("storage-pnpm-store", "pnpm store directory", pnpmRelPath))
 	results = append(results, checkCacheDir("storage-pip-cache", "Python / pip cache (~/.cache/pip)", filepath.Join(".cache", "pip")))
+	results = append(results, checkCacheDir("storage-uv-cache", "Python / uv cache (~/.cache/uv)", filepath.Join(".cache", "uv")))
 	results = append(results, checkCacheDir("storage-cargo-cache", "Rust / Cargo cache (~/.cargo/registry)", filepath.Join(".cargo", "registry")))
+	results = append(results, checkCacheDir("storage-go-modcache", "Go module cache (~/go/pkg/mod)", filepath.Join("go", "pkg", "mod")))
 	results = append(results, checkCacheDir("storage-maven-cache", "Java / Maven repository (~/.m2/repository)", filepath.Join(".m2", "repository")))
 	results = append(results, checkCacheDir("storage-gradle-cache", "Java / Gradle cache (~/.gradle)", ".gradle"))
 	results = append(results, checkCacheDir("storage-nuget-cache", ".NET / NuGet cache (~/.nuget/packages)", filepath.Join(".nuget", "packages")))
@@ -480,7 +660,7 @@ func CheckStoragePermissions(ctx context.Context, opts Options) []CheckResult {
 		swiftRelPath = filepath.Join("Library", "Caches", "org.swift.swiftpm")
 		results = append(results, checkCacheDir("storage-cocoapods-cache", "CocoaPods cache (~/Library/Caches/CocoaPods)", filepath.Join("Library", "Caches", "CocoaPods")))
 	}
-	results = append(results, checkCacheDir("storage-swiftpm-cache", "SwiftPM repository cache", swiftRelPath))
+	results = append(results, checkCacheDir("storage-swift-pm-cache", "SwiftPM repository cache", swiftRelPath))
 	helmRelPath := filepath.Join(".cache", "helm")
 	if opts.GOOS == "darwin" {
 		helmRelPath = filepath.Join("Library", "Caches", "helm")
@@ -538,6 +718,7 @@ func CheckStoragePermissions(ctx context.Context, opts Options) []CheckResult {
 // CheckNetworkProxy evaluates local socket binding and DNS filtering viability.
 func CheckNetworkProxy(ctx context.Context, opts Options) []CheckResult {
 	var results []CheckResult
+	nested, nestedReason := detectNestedSandbox(ctx, opts)
 
 	// 1. Ephemeral Port Binding on 127.0.0.1 (TCP and UDP)
 	tcpLn, tcpErr := net.Listen("tcp", "127.0.0.1:0")
@@ -560,23 +741,45 @@ func CheckNetworkProxy(ctx context.Context, opts Options) []CheckResult {
 	}
 
 	if tcpErr != nil {
-		results = append(results, CheckResult{
-			ID:             "network-port-binding",
-			Category:       "Network & Proxy",
-			Status:         StatusFail,
-			Title:          "Loopback socket binding (127.0.0.1)",
-			Details:        fmt.Sprintf("Failed to bind TCP listener on 127.0.0.1: %v", tcpErr),
-			Recommendation: "Ensure local loopback interface (127.0.0.1) is up and host firewall permits local socket binds.",
-		})
+		if nested {
+			results = append(results, CheckResult{
+				ID:         "network-port-binding",
+				Category:   "Network & Proxy",
+				Status:     StatusConfined,
+				Title:      "Loopback socket binding (127.0.0.1)",
+				Details:    "Nested sandbox restricts loopback listener binding (outer confinement is active)",
+				WhyDetails: fmt.Sprintf("Detected nested sandbox (%s); TCP bind error: %v", nestedReason, tcpErr),
+			})
+		} else {
+			results = append(results, CheckResult{
+				ID:             "network-port-binding",
+				Category:       "Network & Proxy",
+				Status:         StatusFail,
+				Title:          "Loopback socket binding (127.0.0.1)",
+				Details:        fmt.Sprintf("Failed to bind TCP listener on 127.0.0.1: %v", tcpErr),
+				Recommendation: "Ensure local loopback interface (127.0.0.1) is up and host firewall permits local socket binds.",
+			})
+		}
 	} else if udpErr != nil {
-		results = append(results, CheckResult{
-			ID:             "network-port-binding",
-			Category:       "Network & Proxy",
-			Status:         StatusFail,
-			Title:          "Loopback socket binding (127.0.0.1)",
-			Details:        fmt.Sprintf("Failed to bind UDP listener on 127.0.0.1: %v", udpErr),
-			Recommendation: "Ensure local UDP binding on loopback interface (127.0.0.1) is permitted.",
-		})
+		if nested {
+			results = append(results, CheckResult{
+				ID:         "network-port-binding",
+				Category:   "Network & Proxy",
+				Status:     StatusConfined,
+				Title:      "Loopback socket binding (127.0.0.1)",
+				Details:    "Nested sandbox restricts loopback UDP listener binding (outer confinement is active)",
+				WhyDetails: fmt.Sprintf("Detected nested sandbox (%s); UDP bind error: %v", nestedReason, udpErr),
+			})
+		} else {
+			results = append(results, CheckResult{
+				ID:             "network-port-binding",
+				Category:       "Network & Proxy",
+				Status:         StatusFail,
+				Title:          "Loopback socket binding (127.0.0.1)",
+				Details:        fmt.Sprintf("Failed to bind UDP listener on 127.0.0.1: %v", udpErr),
+				Recommendation: "Ensure local UDP binding on loopback interface (127.0.0.1) is permitted.",
+			})
+		}
 	} else {
 		results = append(results, CheckResult{
 			ID:       "network-port-binding",
@@ -590,14 +793,25 @@ func CheckNetworkProxy(ctx context.Context, opts Options) []CheckResult {
 	// 2. In-Process DNS Filtering Proxy
 	dnsSrv, dnsErr := proxy.NewDNSServer(map[string]bool{"registry.npmjs.org": true}, &audit.NopLogger{})
 	if dnsErr != nil {
-		results = append(results, CheckResult{
-			ID:             "network-dns-filter",
-			Category:       "Network & Proxy",
-			Status:         StatusFail,
-			Title:          "In-process DNS filtering proxy",
-			Details:        fmt.Sprintf("Failed to instantiate in-process DNS filter: %v", dnsErr),
-			Recommendation: "Check UDP socket availability on 127.0.0.1 for DNS proxy interceptor.",
-		})
+		if nested {
+			results = append(results, CheckResult{
+				ID:         "network-dns-filter",
+				Category:   "Network & Proxy",
+				Status:     StatusConfined,
+				Title:      "In-process DNS filtering proxy",
+				Details:    "Nested sandbox restricts local DNS proxy binding (outer confinement is active)",
+				WhyDetails: fmt.Sprintf("Detected nested sandbox (%s); DNS proxy bind error: %v", nestedReason, dnsErr),
+			})
+		} else {
+			results = append(results, CheckResult{
+				ID:             "network-dns-filter",
+				Category:       "Network & Proxy",
+				Status:         StatusFail,
+				Title:          "In-process DNS filtering proxy",
+				Details:        fmt.Sprintf("Failed to instantiate in-process DNS filter: %v", dnsErr),
+				Recommendation: "Check UDP socket availability on 127.0.0.1 for DNS proxy interceptor.",
+			})
+		}
 	} else {
 		port := dnsSrv.Port()
 		_ = dnsSrv.Close()
@@ -611,6 +825,11 @@ func CheckNetworkProxy(ctx context.Context, opts Options) []CheckResult {
 	}
 
 	return results
+}
+
+func isExitCode(err error, code int) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == code
 }
 
 // CheckToolchainShims evaluates toolchain shim installation and PATH presence.
@@ -859,14 +1078,23 @@ func (r *Report) ToJSON() ([]byte, error) {
 
 // FormatTerminal generates an ANSI styled text summary suitable for CLI terminal output.
 func (r *Report) FormatTerminal(useColor bool) string {
+	return r.FormatTerminalWithOptions(useColor, false)
+}
+
+// FormatTerminalWithOptions renders the diagnostic report with optional progressive disclosure (--why).
+func (r *Report) FormatTerminalWithOptions(useColor bool, showWhy bool) string {
 	var sb strings.Builder
 
 	passSymbol := "✓ PASS"
+	confinedSymbol := "◈ CONFINED"
+	skippedSymbol := "○ SKIPPED"
 	warnSymbol := "⚠ WARN"
 	failSymbol := "✗ FAIL"
 
 	if useColor {
 		passSymbol = "\033[32m✓ PASS\033[0m"
+		confinedSymbol = "\033[36m◈ CONFINED\033[0m"
+		skippedSymbol = "\033[90m○ SKIPPED\033[0m"
 		warnSymbol = "\033[33m⚠ WARN\033[0m"
 		failSymbol = "\033[31m✗ FAIL\033[0m"
 	}
@@ -875,6 +1103,9 @@ func (r *Report) FormatTerminal(useColor bool) string {
 	sb.WriteString("==================================================\n")
 	sb.WriteString(fmt.Sprintf("Platform:       %s\n", r.Platform))
 	sb.WriteString(fmt.Sprintf("Workspace Root: %s\n", r.WorkspaceRoot))
+	if r.NestedSandbox {
+		sb.WriteString("Environment:    Nested sandbox detected (CONFINED checks are informational)\n")
+	}
 	sb.WriteString(fmt.Sprintf("Timestamp:      %s\n\n", r.Timestamp.Format(time.RFC3339)))
 
 	// Group by category
@@ -904,6 +1135,10 @@ func (r *Report) FormatTerminal(useColor bool) string {
 			switch res.Status {
 			case StatusPass:
 				symbol = passSymbol
+			case StatusConfined:
+				symbol = confinedSymbol
+			case StatusSkipped:
+				symbol = skippedSymbol
 			case StatusWarn:
 				symbol = warnSymbol
 			case StatusFail:
@@ -917,11 +1152,32 @@ func (r *Report) FormatTerminal(useColor bool) string {
 					sb.WriteString(fmt.Sprintf("         %s\n", line))
 				}
 			}
-			if res.Recommendation != "" && res.Status != StatusPass {
+			if showWhy && res.WhyDetails != "" {
+				sb.WriteString(fmt.Sprintf("         Why: %s\n", res.WhyDetails))
+			}
+			if res.Recommendation != "" && res.Status != StatusPass && res.Status != StatusConfined && res.Status != StatusSkipped {
 				sb.WriteString(fmt.Sprintf("         -> Recommendation: %s\n", res.Recommendation))
 			}
 		}
 		sb.WriteString("\n")
+	}
+
+	if r.PostureSummary != nil {
+		ps := r.PostureSummary
+		sb.WriteString("[Posture Summary]\n")
+		sb.WriteString(fmt.Sprintf("  Kernel Backend:  %s\n", ps.KernelBackend))
+		sb.WriteString(fmt.Sprintf("  $HOME Posture:   %s\n", ps.HomeMode))
+		sb.WriteString(fmt.Sprintf("  Protected:       %s\n", strings.Join(ps.ProtectedPaths, ", ")))
+		sb.WriteString(fmt.Sprintf("  Unprotected:     %s\n", ps.UnprotectedNotice))
+		shimDesc := "none installed"
+		if len(ps.ActiveShims) > 0 {
+			pathNote := "not in $PATH"
+			if ps.ShimsInPath {
+				pathNote = "active in $PATH"
+			}
+			shimDesc = fmt.Sprintf("%d installed (%s) — %s", len(ps.ActiveShims), strings.Join(ps.ActiveShims, ", "), pathNote)
+		}
+		sb.WriteString(fmt.Sprintf("  Toolchain Shims: %s\n\n", shimDesc))
 	}
 
 	healthStatus := "HEALTHY"
@@ -938,8 +1194,8 @@ func (r *Report) FormatTerminal(useColor bool) string {
 	}
 
 	sb.WriteString("--------------------------------------------------\n")
-	sb.WriteString(fmt.Sprintf("Summary: %d passed, %d warnings, %d failures (System %s)\n",
-		r.Passed, r.Warnings, r.Failures, healthStatus))
+	sb.WriteString(fmt.Sprintf("Summary: %d passed, %d confined, %d skipped, %d warnings, %d failures (System %s)\n",
+		r.Passed, r.Confined, r.Skipped, r.Warnings, r.Failures, healthStatus))
 
 	return sb.String()
 }

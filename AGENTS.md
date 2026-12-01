@@ -56,10 +56,14 @@ airlock/
 ## 4. Inter-Repo IPC Contracts & Wire Protocols
 
 - **CLI Protocol:** Invoked by Fabrial as Tier 1 engine via `airlock run --profile <profile> -- <command>`.
-- **Exit Codes:**
-  - `0`: Success.
-  - `126`: Blocked by kernel sandbox policy (`EPERM` / `EACCES`).
-  - `127`: Target binary not found.
+- **Canonical Exit Codes (Reconciled across Binary, `AGENTS.md`, and `llms.txt`):**
+  - `0`: Success (including `--help`, `version`, `explain`, healthy or `CONFINED`-only `doctor`).
+  - `1`: Runtime / unhealthy `doctor` / generic tool error.
+  - `2`: CLI usage / unknown flag / invalid config syntax (`UB-CLI-v2 FixForwardError`).
+  - `30`: Pre-flight policy / `airlock vet --strict` / Siren violation blocked.
+  - `40`: Fail-closed secret scrub / MCP credential boundary violation.
+  - `126`: Kernel sandbox execution denial (`EPERM` / `EACCES` / unsupported OS fail-closed).
+  - `127`: Target command binary not found.
 - **Audit Log:** Violations are written to `~/.airlock/audit.log` for ingestion by Argus and Fabrial.
 
 ---
@@ -109,7 +113,7 @@ golangci-lint run
 ./bin/airlock run -- npm install lodash
 
 # Run audit query
-./bin/airlock audit --last
+./bin/airlock audit list --limit 20
 ```
 
 ---

@@ -220,10 +220,46 @@ func (m *DefaultManager) Cleanup() error {
 	return rmErr
 }
 
+// ScavengeReport summarizes the outcome of a safe orphan scratch reclamation pass (`airlock gc`).
+type ScavengeReport struct {
+	BaseDir        string   `json:"base_dir"`
+	DryRun         bool     `json:"dry_run"`
+	Scanned        int      `json:"scanned"`
+	Removed        int      `json:"removed"`
+	ActiveSkipped  int      `json:"active_skipped"`
+	GraceSkipped   int      `json:"grace_skipped"`
+	UnsafeSkipped  int      `json:"unsafe_skipped"`
+	ReclaimedBytes int64    `json:"reclaimed_bytes"`
+	RemovedPaths   []string `json:"removed_paths,omitempty"`
+}
+
+// ScavengeOptions configures `ScavengeOrphansDetailed`.
+type ScavengeOptions struct {
+	BaseDir string
+	MaxAge  time.Duration
+	DryRun  bool
+}
+
 // ScavengeOrphans purges abandoned airlock-* directories while preserving any live session
 // holding rootDir/.lock (regardless of ModTime or maxAge) and respecting a 5-second creation
-// grace period. Refuses symlinks at every traversal via os.OpenRoot.
+// grace period. Refuses symlinks and foreign-UID directories fail-closed via os.OpenRoot + Lstat.
 func ScavengeOrphans(baseDir string, maxAge time.Duration) (int, error) {
+	rep, err := ScavengeOrphansDetailed(ScavengeOptions{
+		BaseDir: baseDir,
+		MaxAge:  maxAge,
+		DryRun:  false,
+	})
+	if err != nil {
+		return 0, err
+	}
+	return rep.Removed, nil
+}
+
+// ScavengeOrphansDetailed inspects and optionally reclaims abandoned airlock-* scratch
+// directories under opts.BaseDir while enforcing os.Lstat symlink rejection, UID ownership
+// verification, non-blocking LOCK_EX|LOCK_NB liveness probes, and the 5-second grace window.
+func ScavengeOrphansDetailed(opts ScavengeOptions) (*ScavengeReport, error) {
+	baseDir := opts.BaseDir
 	if baseDir == "" {
 		baseDir = os.TempDir()
 	}
@@ -233,89 +269,150 @@ func ScavengeOrphans(baseDir string, maxAge time.Duration) (int, error) {
 
 	baseRoot, err := os.OpenRoot(baseDir)
 	if err != nil {
-		return 0, fmt.Errorf("scratch: failed to open base directory root %s: %w", baseDir, err)
+		return nil, fmt.Errorf("scratch: failed to open base directory root %s: %w", baseDir, err)
 	}
 	defer func() { _ = baseRoot.Close() }()
 
 	entries, err := os.ReadDir(baseDir)
 	if err != nil {
-		return 0, fmt.Errorf("scratch: failed to read base directory %s: %w", baseDir, err)
+		return nil, fmt.Errorf("scratch: failed to read base directory %s: %w", baseDir, err)
 	}
 
+	report := &ScavengeReport{
+		BaseDir: baseDir,
+		DryRun:  opts.DryRun,
+	}
 	now := time.Now()
-	cleaned := 0
 
 	for _, entry := range entries {
 		name := entry.Name()
 		if !strings.HasPrefix(name, "airlock-") {
 			continue
 		}
-		if scavengeCandidate(baseRoot, baseDir, name, now, maxAge) {
-			cleaned++
+		report.Scanned++
+		outcome, reclaimed := scavengeCandidateDetailed(baseRoot, baseDir, name, now, opts.MaxAge, opts.DryRun)
+		switch outcome {
+		case scavengeRemoved:
+			report.Removed++
+			report.ReclaimedBytes += reclaimed
+			report.RemovedPaths = append(report.RemovedPaths, filepath.Join(baseDir, name))
+		case scavengeActive:
+			report.ActiveSkipped++
+		case scavengeGrace:
+			report.GraceSkipped++
+		case scavengeUnsafe:
+			report.UnsafeSkipped++
 		}
 	}
 
-	return cleaned, nil
+	return report, nil
 }
 
-func scavengeCandidate(baseRoot *os.Root, baseDir, name string, now time.Time, maxAge time.Duration) bool {
+type scavengeOutcome int
+
+const (
+	scavengeNone scavengeOutcome = iota
+	scavengeRemoved
+	scavengeActive
+	scavengeGrace
+	scavengeUnsafe
+)
+
+func dirSizeBytes(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if !d.IsDir() {
+			if info, statErr := d.Info(); statErr == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
+}
+
+func scavengeCandidateDetailed(baseRoot *os.Root, baseDir, name string, now time.Time, maxAge time.Duration, dryRun bool) (scavengeOutcome, int64) {
 	info, err := baseRoot.Lstat(name)
 	if err != nil {
-		return false
+		return scavengeUnsafe, 0
 	}
-	// Refuse symlinks and non-directory entries fail-closed.
-	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-		return false
+	// Refuse symlinks, non-directory entries, and directories not owned by the current UID fail-closed.
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || !isOwnedByCurrentUser(info) {
+		return scavengeUnsafe, 0
 	}
 
 	dirRoot, err := baseRoot.OpenRoot(name)
 	if err != nil {
-		return false
+		return scavengeUnsafe, 0
 	}
 	defer func() { _ = dirRoot.Close() }()
 
 	fullPath := filepath.Join(baseDir, name)
 	age := now.Sub(info.ModTime())
 
+	// Enforce 5-second creation grace period BEFORE probing flock so a concurrent scavenger
+	// never races New() between OpenFile(".lock") and unix.Flock(LOCK_EX|LOCK_NB).
+	if age < ScavengeGracePeriod {
+		return scavengeGrace, 0
+	}
+
 	lockInfo, lockErr := dirRoot.Lstat(LockFileName)
 	if lockErr == nil {
-		// Sentinel exists: refuse tampered/symlinked sentinel fail-closed.
-		if lockInfo.Mode()&os.ModeSymlink != 0 || !lockInfo.Mode().IsRegular() {
-			return false
+		// Sentinel exists: refuse tampered/symlinked/foreign-UID sentinel fail-closed.
+		if lockInfo.Mode()&os.ModeSymlink != 0 || !lockInfo.Mode().IsRegular() || !isOwnedByCurrentUser(lockInfo) {
+			return scavengeUnsafe, 0
 		}
 
 		// Non-blocking lock probe: ErrLockHeld => LIVE session, skip unconditionally.
 		lh, err := tryAcquireExistingLockInRoot(dirRoot, LockFileName)
 		if err != nil {
-			return false
+			if errors.Is(err, ErrLockHeld) {
+				return scavengeActive, 0
+			}
+			return scavengeUnsafe, 0
 		}
 
-		// Enforce 5-second creation grace period against racing New() between open and flock.
-		if age < ScavengeGracePeriod {
+		size := dirSizeBytes(fullPath)
+		if dryRun {
 			_ = lh.Unlock()
-			return false
+			return scavengeRemoved, size
 		}
 
 		if runtime.GOOS == "windows" {
 			_ = lh.Unlock()
-			return os.RemoveAll(fullPath) == nil
+			if os.RemoveAll(fullPath) == nil {
+				return scavengeRemoved, size
+			}
+			return scavengeNone, 0
 		}
 
 		// Keep exclusive advisory lock held while unlinking abandoned directory.
 		rmErr := os.RemoveAll(fullPath)
 		_ = lh.Unlock()
-		return rmErr == nil
+		if rmErr == nil {
+			return scavengeRemoved, size
+		}
+		return scavengeNone, 0
 	}
 
 	if errors.Is(lockErr, os.ErrNotExist) {
-		// Legacy pre-v0.12.3 directory without .lock OR mid-creation window before AcquireLock.
-		if age < ScavengeGracePeriod {
-			return false
-		}
+		// Legacy pre-v0.12.3 directory without .lock
 		if age > maxAge {
-			return os.RemoveAll(fullPath) == nil
+			size := dirSizeBytes(fullPath)
+			if dryRun {
+				return scavengeRemoved, size
+			}
+			if os.RemoveAll(fullPath) == nil {
+				return scavengeRemoved, size
+			}
 		}
 	}
 
-	return false
+	return scavengeNone, 0
 }

@@ -24,12 +24,20 @@ var mcpProfileTemplate string
 // toolchains permitted inside $HOME when --strict-home flips $HOME to default-deny.
 var DefaultStrictHomeToolchains = []string{
 	"~/.npm",
+	"~/Library/pnpm",
+	"~/.local/share/pnpm",
 	"~/.cache/pip",
+	"~/Library/Caches/pip",
+	"~/.cache/uv",
+	"~/Library/Caches/uv",
 	"~/go/pkg/mod",
+	"~/.cache/go-build",
+	"~/Library/Caches/go-build",
 	"~/.cargo/registry",
 	"~/.cargo/git",
-	"~/Library/Caches/go-build",
-	"~/Library/Caches/pip",
+	"~/Library/Caches/org.swift.swiftpm",
+	"~/.cache/org.swift.swiftpm",
+	"~/.swiftpm",
 	"~/.cargo/bin",
 	"~/.rustup",
 	"~/go/bin",
@@ -514,9 +522,9 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		p.AntiLoopback = true
 	}
 
-	// Default-deny $HOME (--strict-home) is enabled by default for untrusted-agent (RFC-2026-11-28-72).
+	// Default-deny $HOME (--strict-home) is enabled by default for untrusted-agent and strict profiles (RFC-2026-11-28-72 / RFC-2026-11-30-76).
 	isUntrusted := strings.EqualFold(p.Profile, "untrusted-agent") || strings.EqualFold(p.Profile, "untrusted_agent")
-	if isUntrusted {
+	if isUntrusted || strings.EqualFold(p.Profile, "strict") {
 		p.StrictHome = true
 	}
 

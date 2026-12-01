@@ -1,26 +1,65 @@
 # Airlock
 
-> Sub-15ms zero-trust workstation sandbox for AI coding agents and package managers using Apple Seatbelt, Landlock LSM, and seccomp.
+> Sub-15ms zero-trust workstation sandbox for AI coding agents and package managers using Apple Seatbelt, Landlock LSM, and seccomp-BPF.
 
 ## Core Capabilities
-- Sub-15ms Cold Start: Executes directly via kernel containment primitives without virtualization or daemon overhead.
-- Platform Native Sandboxing: Apple Seatbelt (`sandbox-exec`) on macOS, Landlock LSM and seccomp-bpf on Linux.
-- 18+ Package Manager Profiles: Out-of-the-box isolation for npm, pnpm, yarn, bun, pip, uv, cargo, go, maven, gradle, swift, dotnet.
-- Strict Credential Quarantine: Denies reads and writes to `~/.ssh`, `~/.aws`, `~/.gnupg`, Keychains.
-- Model Context Protocol (MCP) Server: Stdio MCP tool provider for AI coding assistants.
+- **Sub-15ms Cold Start:** Executes directly via kernel containment primitives without virtualization or daemon overhead.
+- **Platform Native Sandboxing:** Apple Seatbelt (`sandbox-exec`) on macOS, Bubblewrap + Landlock LSM + seccomp-BPF on Linux, Job Objects on Windows.
+- **Strict Credential Quarantine & `--strict-home`:** Denies reads/writes to `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.locksmith`, Keychains, browser stores, shell histories/rc, `.env*`, and `.git/hooks`; `--strict-home` flips macOS Seatbelt `$HOME` to default-deny allowlist mode (default on `strict` and `untrusted-agent`).
+- **Pre-Mapped Polyglot Caches:** Read-only host cache visibility + isolated staging for `npm`, `pnpm`, `pip`, `uv`, `cargo`, `go`, and `swift`.
+- **Nested-Sandbox-Aware Diagnostics:** `airlock doctor` distinguishes `PASS`, `CONFINED` (non-failing `exit 0` inside nested sandboxes), `SKIPPED` (absent optional caches), `WARN`, and `FAIL`.
+- **Model Context Protocol (MCP) Server:** Stdio MCP server (`airlock mcp`) and offline external MCP server wrapper (`airlock mcp wrap`).
 
-## CLI Usage
-- `airlock run -- <command>`: Executes command under kernel-enforced sandbox.
-- `airlock run --profile <name> -- <command>`: Forces specific isolation profile.
-- `airlock doctor`: Probes host kernel sandbox features and capabilities.
-- `airlock audit --last`: Displays recent denied syscalls and file access attempts.
+## CLI Command Registry
+- `airlock doctor [--json] [--why] [--quiet] [--fix] [--ai] [--workspace <path>]`: Probe kernel sandbox readiness, caches (`npm`/`pnpm`/`pip`/`uv`/`cargo`/`go`/`swift`), shims, and `$HOME` posture.
+- `airlock init [--type <node|python|rust|go|swift|agent|general>] [--output <path>] [--force] [--json] [--quiet]`: Generate a project-tailored `airlock.yaml` policy file.
+- `airlock explain [sandbox|shims|seatbelt|landlock|ssh|worktree|profiles|strict-home|egress] [--why] [--json]`: Calm progressive-disclosure explanations (`exit 0`, zero warning chrome).
+- `airlock run [flags] -- <command> [args...]` (alias: `exec`): Execute a command under kernel confinement. Supports `--profile`, `--strict-home`, `--airgap`, `--allow-egress`, `--dry-run`, `--config`, `--json`, `--why`, `--quiet`.
+- `airlock profile [list|show <name>] [--json] [--quiet]` (alias: `profiles`): List built-in profiles or inspect full network/filesystem/vetting rules for a profile.
+- `airlock vet [--strict] [--dir <path>] [--profile <name>] [--config <path>] [--sbpl <path>] [--json] [--why] [-- <command>]`: Run Argus supply-chain inspection and Siren hard-boundary profile linting (exits `30` on findings).
+- `airlock audit [list|tail|stats|export|prune] [flags]`: Query (`audit list --limit 20`), stream (`audit tail`), aggregate (`audit stats`), export (`audit export`), or prune (`audit prune --older-than 30d`) `~/.airlock/audit.log`.
+- `airlock config [validate|show] [--config <path>] [--json] [--quiet]`: Validate `airlock.yaml` guardrails or display effective configuration.
+- `airlock shim [install|uninstall|list|status] [--target <dir>] [--json] [--quiet]`: Manage transparent `$PATH` shims and inspect activation status.
+- `airlock gc [--base <dir>] [--max-age <dur>] [--dry-run] [--json] [--quiet]`: Safely reclaim abandoned `/tmp/airlock-*` scratch dirs using non-blocking `flock` liveness guards + 5s grace window.
+- `airlock completion [zsh|bash|fish]`: Emit registry-driven shell completions.
+- `airlock mcp` / `airlock mcp wrap [--lockfile <path>] [--cache-dir <dir>] [--allow-network <host:port>] -- <command>`: Start stdio MCP server or wrap an external MCP server offline.
+- `airlock version [--json] [--quiet]`: Print semantic version and build metadata.
+
+## Execution Profiles
+- `standard` (deprecated alias: `default`): Baseline hardened sandbox for polyglot package managers & builds (`Go`, `Rust`, `Node`, `Python`, `Swift`).
+- `agent`: Autonomous coding assistants with AI model APIs, anti-loopback, and auto-leased Locksmith keys.
+- `dev-agent`: Developer coding agents with expanded credential masking (`~/.config/gh`, `~/.gnupg`) and anti-loopback.
+- `untrusted-agent`: Hardest third-party agent jail — immutable `PATH`, `--strict-home`, `--vet-strict`, SSH/shell-rc/cron lock, and `WAN=DENY` until `--allow-egress` or `--keyless-proxy`.
+- `strict`: Default-deny `$HOME` (`--strict-home`) + strict Argus/Siren pre-execution vetting (`--vet-strict`).
+- `airgap`: Total offline kernel isolation (denies all outbound network traffic).
+- `anti-loopback`: Hardened anti-loopback confinement blocking host localhost control-plane probing (CVE-2026-25253).
+- `mcp-gateway`: Model Context Protocol gateways with anti-loopback and credential isolation (CVE-2026-125926).
+- `mcp`: Hermetic offline MCP server wrapper profile (`airlock mcp wrap`).
+- `web-worker`: Web application runtimes defended against webshell execution (blocks `/bin/sh`, `bash`, `zsh`, `python3`).
+
+## Canonical Exit Codes
+- `0`: Success (including `--help`, `version`, `explain`, healthy or `CONFINED`-only `doctor`).
+- `1`: Runtime / unhealthy `doctor` / generic tool error.
+- `2`: CLI usage / unknown flag / invalid config syntax (`UB-CLI-v2 FixForwardError` to STDERR or JSON when `--json` / `AIRLOCK_OUTPUT=json`).
+- `30`: Pre-flight policy / `airlock vet --strict` / Siren violation blocked.
+- `40`: Fail-closed secret scrub / MCP credential boundary violation.
+- `126`: Kernel sandbox execution denial (`EPERM` / `EACCES` / unsupported OS fail-closed).
+- `127`: Target command binary not found.
+
+## Agent vs. Human Security Boundaries
+Autonomous AI agents SHOULD freely run `airlock doctor`, `airlock profile list/show`, `airlock run --dry-run`, `airlock vet --strict`, `airlock explain`, `airlock config validate`, and `airlock audit list/stats`.
+Autonomous AI agents MUST NOT invoke the following privilege-expanding operations without explicit human operator approval:
+- `--net`: Direct external network escape hatch bypassing the egress proxy.
+- `--allow-egress`: Expanding allowed external API/registry hostnames (deprecated alias: `--allow-domain`).
+- `--lease-secret`: Requesting dynamic credential leases from Locksmith.
+- `shim install`: Modifying host `$PATH` / `~/.airlock/bin` workstation shims.
 
 ## Key Files & Paths
 - Audit Log: `~/.airlock/audit.log`
-- Configuration: `airlock.yaml`
-- Documentation: README.md & AGENTS.md
+- Configuration: `airlock.yaml` / `.airlock.yaml`
+- Documentation: `README.md`, `AGENTS.md`, `docs/use-cases/`
 
-
-## Paved-Road Integration (`2026-11-22`: `UB-CLI-v2`, Opaque Leases & `BLPR-v1`)
-- Progressive disclosure: `airlock explain [topic] [--json]` & calm ≤3-line `FixForwardError` (`exit_code: 30` on sandbox denial)
+## Paved-Road Integration (`UB-CLI-v2`, Opaque Leases & `BLPR-v1`)
+- All subcommand `--help` outputs emit `--double-dash` flags to STDOUT and exit `0`; unknown flags emit `UB-CLI-v2 FixForwardError` (`exit_code: 2`).
+- `airlock run --dry-run [--json]` outputs compiled rules, mount table, and scrubbed environment **keys only** (never secret values, zero execs, zero Locksmith leases).
 - MCP (`UB-MCP-v1`): `airlock_exec` accepts `secret_leases[]`, `session_id`, `emit_receipt`; redeems opaque leases over `LOCKSMITH_SOCKET`, scrubs leaked secrets fail-closed (`exit_code: 40`), and emits signed `BLPR-v1` receipts under `FABRIAL_RECEIPT_DIR`.

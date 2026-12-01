@@ -4,13 +4,46 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"os"
-	"strings"
 
 	"github.com/bonjoski/airlock/pkg/mcp"
+	"github.com/bonjoski/airlock/pkg/ux"
+	"github.com/bonjoski/airlock/pkg/version"
 )
 
-func handleMCPWrap(args []string) {
+func runMCP(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "wrap":
+			return runMCPWrap(args[1:], stdout, stderr)
+		case "help", "-h", "--help":
+			_, _ = fmt.Fprintln(stdout, `Airlock MCP — Model Context Protocol Stdio Server & Offline Server Wrapper
+
+Usage:
+  airlock mcp
+  airlock mcp wrap [--lockfile <path>] [--cache-dir <dir>] [--allow-network <host:port>] [--workspace <path>] -- <command> [args...]
+
+Subcommands:
+  (default)  Start the Airlock stdio MCP server exposing airlock_exec and airlock_vet
+  wrap       Confine an external stdio MCP server inside an offline kernel sandbox`)
+			return ux.ExitSuccess
+		default:
+			ffe := ux.FormatUnknownFlagError("airlock mcp", fmt.Sprintf("unknown argument %q", args[0]), "airlock mcp --help")
+			_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+			return ux.ExitUsage
+		}
+	}
+
+	server := mcp.NewServer(os.Stdin, stdout, mcp.WithVersion(version.Version))
+	if err := server.Serve(context.Background()); err != nil {
+		fmt.Fprintf(stderr, "airlock mcp: server error: %v\n", err)
+		return ux.ExitError
+	}
+	return ux.ExitSuccess
+}
+
+func runMCPWrap(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("airlock mcp wrap", flag.ContinueOnError)
 
 	var (
@@ -25,45 +58,23 @@ func handleMCPWrap(args []string) {
 	fs.StringVar(&allowNetwork, "allow-network", "", "Optional allowlisted endpoint (host:port); default zero WAN egress")
 	fs.StringVar(&workspace, "workspace", "", "Override workspace root directory")
 
-	// Split flags from command at "--" if present
-	cmdIndex := -1
-	for i, arg := range args {
-		if arg == "--" {
-			cmdIndex = i
-			break
-		}
-	}
-
-	var flagArgs []string
-	var cmdArgs []string
-
-	if cmdIndex != -1 {
-		flagArgs = args[:cmdIndex]
-		cmdArgs = args[cmdIndex+1:]
-	} else {
-		var nonFlagStart = -1
-		for i, arg := range args {
-			if !strings.HasPrefix(arg, "-") {
-				nonFlagStart = i
-				break
-			}
-		}
-		if nonFlagStart != -1 {
-			flagArgs = args[:nonFlagStart]
-			cmdArgs = args[nonFlagStart:]
-		} else {
-			flagArgs = args
-		}
-	}
-
-	if err := fs.Parse(flagArgs); err != nil {
-		fmt.Fprintf(os.Stderr, "airlock mcp wrap: %v\n", err)
-		os.Exit(1)
+	flagArgs, cmdArgs := splitFlagAndCmdArgs(args, fs)
+	usage := "Usage: airlock mcp wrap [flags] -- <command> [args...]\n\nWrap an external stdio MCP server inside an offline kernel sandbox."
+	if handled, code := parseFlagSet(fs, flagArgs, stdout, stderr, usage, "airlock mcp wrap --help"); handled {
+		return code
 	}
 
 	if len(cmdArgs) == 0 {
-		fmt.Fprintln(os.Stderr, "airlock mcp wrap: no command specified for execution (usage: airlock mcp wrap [flags] -- <cmd...>)")
-		os.Exit(1)
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_MISSING_COMMAND",
+			Summary:        "No MCP server command specified for `airlock mcp wrap`",
+			RemediationCmd: "airlock mcp wrap -- uvx mcp-server-sqlite",
+			WhyOneLiner:    "Pass the MCP server command to confine after `--`.",
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+		return ux.ExitUsage
 	}
 
 	launcher := mcp.NewLauncher(mcp.LauncherConfig{
@@ -72,15 +83,15 @@ func handleMCPWrap(args []string) {
 		AllowNetwork: allowNetwork,
 		Workspace:    workspace,
 		Stdin:        os.Stdin,
-		Stdout:       os.Stdout,
-		Stderr:       os.Stderr,
+		Stdout:       stdout,
+		Stderr:       stderr,
 	})
 
 	exitCode, err := launcher.Launch(context.Background(), cmdArgs)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "airlock mcp wrap: %v\n", err)
-		os.Exit(exitCode)
+		fmt.Fprintf(stderr, "airlock mcp wrap: %v\n", err)
+		return exitCode
 	}
 
-	os.Exit(exitCode)
+	return exitCode
 }

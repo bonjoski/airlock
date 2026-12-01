@@ -500,10 +500,22 @@ func GenerateTemplate(projectType string) string {
 		comment = "# Airlock Policy — Container / Kubernetes Workspace"
 		specificDomains = []string{"docker.io", "registry-1.docker.io", "ghcr.io", "quay.io", "gcr.io"}
 		specificEnv = []string{"HELM_CACHE_HOME", "DOCKER_CONFIG"}
+	case "agent", "dev-agent", "ai":
+		comment = "# Airlock Policy — Autonomous AI Coding Agent Workspace (strict_home enabled)"
+		specificDomains = []string{"api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com", "github.com", "api.github.com"}
+		specificEnv = []string{"CI", "NODE_ENV"}
 	default:
 		comment = "# Airlock Policy — General Workspace"
 		specificDomains = []string{"registry.npmjs.org", "pypi.org", "crates.io"}
 		specificEnv = []string{"CI"}
+	}
+
+	strictHomeDefault := "false"
+	vetStrictDefault := "false"
+	switch strings.ToLower(projectType) {
+	case "agent", "dev-agent", "ai":
+		strictHomeDefault = "true"
+		vetStrictDefault = "true"
 	}
 
 	var sb strings.Builder
@@ -532,6 +544,8 @@ func GenerateTemplate(projectType string) string {
 	sb.WriteString("    - \"DATABASE_URL\"\n")
 	sb.WriteString("    - \"AWS_SECRET_ACCESS_KEY\"\n\n")
 	sb.WriteString("filesystem:\n")
+	sb.WriteString("  # Flip macOS Seatbelt $HOME from denylist to default-deny allowlist (--strict-home)\n")
+	sb.WriteString(fmt.Sprintf("  strict_home: %s\n", strictHomeDefault))
 	sb.WriteString("  # Additional read-only host paths required by tooling\n")
 	sb.WriteString("  allow_read: []\n")
 	sb.WriteString("  # Additional scratch/temp writable directories\n")
@@ -541,7 +555,7 @@ func GenerateTemplate(projectType string) string {
 	sb.WriteString("vetting:\n")
 	sb.WriteString("  # Run Argus static analysis heuristics before sandboxed execution\n")
 	sb.WriteString("  enable: true\n")
-	sb.WriteString("  strict: false\n")
+	sb.WriteString(fmt.Sprintf("  strict: %s\n", vetStrictDefault))
 	sb.WriteString("  ignored_rules: []\n\n")
 	sb.WriteString("interactive:\n")
 	sb.WriteString("  # Prompt user on terminal for runtime permission when unknown domain is requested\n")

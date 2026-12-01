@@ -25,38 +25,27 @@ func handleVet(args []string) {
 
 func runVet(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("airlock vet", flag.ContinueOnError)
-	fs.SetOutput(stderr)
 
 	strict := fs.Bool("strict", true, "Fail closed on High/Critical supply-chain findings and Siren sandbox misconfigurations (exit 30)")
 	workspace := fs.String("workspace", "", "Override workspace directory to inspect")
 	dirFlag := fs.String("dir", "", "Alias for --workspace: directory to inspect")
-	profileName := fs.String("profile", "", "Execution profile to compile and lint in strict mode")
+	profileName := fs.String("profile", "", fmt.Sprintf("Execution profile to compile and lint in strict mode (%s)", ux.ProfileNamesCSV()))
 	configPath := fs.String("config", "", "Explicit path to airlock.yaml / .airlock.yaml policy file")
 	sbplPath := fs.String("sbpl", "", "Optional path to compiled SBPL or Landlock policy file to lint directly")
 	jsonOut := fs.Bool("json", false, "Output report as structured JSON")
 	showWhy := fs.Bool("why", false, "Progressive disclosure: expand Siren finding details and remediation guidance")
+	quiet := fs.Bool("quiet", false, "Suppress non-essential output on success")
+	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
 	vetTool := fs.String("vetpkg", "", "Optional path to external vetpkg / argus binary analyzer")
 
-	cmdIndex := -1
-	for i, arg := range args {
-		if arg == "--" {
-			cmdIndex = i
-			break
-		}
+	flagArgs, cmdArgs := splitFlagAndCmdArgs(args, fs)
+	usageHeader := "Usage: airlock vet [flags] [-- <command> [args...]]\n\nRun Argus supply-chain analysis and Siren hard-boundary profile linting (exits 30 on findings)."
+	if handled, code := parseFlagSet(fs, flagArgs, stdout, stderr, usageHeader, "airlock vet --help"); handled {
+		return code
 	}
 
-	var flagArgs []string
-	var cmdArgs []string
-	if cmdIndex != -1 {
-		flagArgs = args[:cmdIndex]
-		cmdArgs = args[cmdIndex+1:]
-	} else {
-		flagArgs = args
-	}
-
-	if err := fs.Parse(flagArgs); err != nil {
-		return 1
-	}
+	effectiveJSON := isJSONOutput(*jsonOut)
+	*jsonOut = effectiveJSON
 
 	ws := *workspace
 	if ws == "" && *dirFlag != "" {
@@ -191,7 +180,7 @@ func runVet(args []string, stdout, stderr io.Writer) int {
 		}
 		data, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Fprintln(stdout, string(data))
-	} else {
+	} else if !*quiet || report.BlockExecution {
 		fmt.Fprintln(stdout, "Argus Supply Chain Static Analysis & Threat Inspection")
 		fmt.Fprintln(stdout, "=======================================================")
 		fmt.Fprintf(stdout, "Workspace Root: %s\n", absWS)
@@ -236,9 +225,9 @@ func runVet(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if report.BlockExecution {
-		return 1
+		return ux.ExitPolicyBlocked
 	}
-	return 0
+	return ux.ExitSuccess
 }
 
 func buildSirenFixForwardError(findings []vet.SirenFinding) *ux.FixForwardError {

@@ -91,6 +91,12 @@ func DefaultToolMappings() []ToolCacheMapping {
 			HostRelPath: filepath.Join(".cache", "go-build"),
 			EnvVar:      "GOCACHE",
 		},
+		{
+			Name:        "swiftpm",
+			Subdir:      "swiftpm",
+			HostRelPath: filepath.Join("Library", "Caches", "org.swift.swiftpm"),
+			EnvVar:      "SWIFTPM_CACHE_DIR",
+		},
 	}
 }
 

@@ -13,6 +13,38 @@ Airlock (`airlock`) provides sub-8ms, zero-VM process confinement for package ma
 
 ---
 
+## ⚡ 60-Second Quickstart
+
+```bash
+# 1. Install via Homebrew (or standalone installer)
+brew tap bonjoski/tap && brew install airlock
+
+# 2. Verify host kernel sandbox, caches & $HOME posture (safe inside nested sandboxes)
+airlock doctor
+
+# 3. Preview or run any package install / coding agent inside sub-15ms kernel confinement
+airlock run --profile strict --dry-run -- npm test
+airlock run -- npm install
+```
+
+### 📚 Use-Case Guide Index ([`docs/use-cases/`](docs/use-cases/README.md))
+
+| Guide | Task | Primary Command |
+| :--- | :--- | :--- |
+| [01. Fast Linter Sandboxing](docs/use-cases/01-fast-linter-sandboxing.md) | Zero-egress sub-15ms linter confinement | `airlock run --profile airgap -- gofmt -w .` |
+| [02. Sandboxed Package Managers](docs/use-cases/02-sandboxed-package-managers.md) | Isolate `npm`/`pip`/`cargo`/`uv`/`go`/`swift` installs | `airlock shim install && airlock shim status` |
+| [03. Pre-Flight Policy Vetting](docs/use-cases/03-preflight-policy-vetting.md) | Argus supply-chain + Siren hard-boundary lint (`exit 30`) | `airlock vet --strict --dir .` |
+| [04. Offline Code Exploration](docs/use-cases/04-offline-code-exploration.md) | Zero-egress code search for autonomous agents | `airlock run --profile airgap -- rg "TODO" src/` |
+| [05. Custom Sandbox Profiles](docs/use-cases/05-custom-sandbox-profiles.md) | Inspect built-in profiles & workspace policies | `airlock profile list && airlock profile show strict` |
+| [06. Opaque Leases (MCP)](docs/use-cases/06-opaque-lease-mcp-execution.md) | Locksmith opaque leases & `BLPR-v1` receipts (`exit 40` on leak) | `airlock mcp` |
+| [07. Archive Zip-Slip Confinement](docs/use-cases/07-archive-zip-slip-confinement.md) | Block path-escaping `tar`/`unzip` archives | `airlock run -- tar -xf pkg.tar.gz` |
+| [08. Scratch Liveness & Honeytokens](docs/use-cases/08-scratch-liveness-and-honeytoken-tripwires.md) | $N=8$ `flock` scratch guards, `airlock gc`, and canary decoys | `airlock run --profile untrusted-agent --honeytokens -- <cmd>` |
+| [09. Default-Deny `$HOME`](docs/use-cases/09-default-deny-home-and-workstation-secrets.md) | Flip `$HOME` to allowlist mode (`--strict-home`) | `airlock run --profile dev-agent --strict-home -- <cmd>` |
+| [10. Debugging `--strict-home` & Polyglot Builds](docs/use-cases/10-debugging-strict-home-and-polyglot-builds.md) | Preview rules via `--dry-run`, polyglot cache diagnostics & `gc` | `airlock run --profile strict --dry-run -- swift build` |
+| [Untrusted Agent Frameworks](docs/use-cases/confinement-for-untrusted-agent-frameworks.md) | Immutable `PATH`, SSH/rc lock & declared-API-only egress | `airlock run --profile untrusted-agent --allow-egress api.anthropic.com -- <cmd>` |
+
+---
+
 ## 🛑 Why Airlock is Needed (The Problem)
 
 ### 1. Package Managers Run Arbitrary Code as You
@@ -213,6 +245,7 @@ Every primary developer use case is documented with copy-pasteable commands and 
 | **Zero-Secret Opaque Leases & `BLPR-v1` Receipts (MCP)** | Redeem Locksmith opaque `secret_leases` inside `airlock_exec`, fail closed (`exit_code: 40`) on stdout leaks, and emit signed `BLPR-v1` DSSE receipts | [Recipe](#opaque-secret-leases--blpr-v1-provenance-receipts-ub-mcp-v1) |
 | **Scratch Liveness Guards & Honeytoken Tripwires** | Preserve long-lived $N=8$ subagent workspaces with `flock`/`LockFileEx` liveness guards and detect exfiltration via opt-in profile-safe virtual `$HOME` decoys:<br/>`airlock run --profile untrusted-agent --honeytokens -- <cmd>` | [Guide](docs/use-cases/08-scratch-liveness-and-honeytoken-tripwires.md) |
 | **Default-Deny `$HOME` & Workstation Secret Denials (`--strict-home`)** | Block `~/.locksmith`, shell histories/rc files, infra/DB dotfiles, AI stores, keychains & browsers across all profiles, and flip macOS Seatbelt `$HOME` to default-deny allowlist mode:<br/>`airlock run --profile dev-agent --strict-home -- <cmd>` | [Guide](docs/use-cases/09-default-deny-home-and-workstation-secrets.md) |
+| **Debugging `--strict-home` & Polyglot Builds (`--dry-run`, `gc`)** | Preview compiled Seatbelt/Landlock rules, mount tables, and key-only env diffs with zero execs/leases, inspect polyglot caches (`uv`/`go`/`swift`), and reclaim orphaned scratch dirs:<br/>`airlock run --profile strict --dry-run -- swift build` | [Guide](docs/use-cases/10-debugging-strict-home-and-polyglot-builds.md) |
 
 ### Opaque Secret Leases & `BLPR-v1` Provenance Receipts (`UB-MCP-v1`)
 
@@ -248,7 +281,7 @@ airlock explain ssh --why
 airlock explain sandbox --json
 ```
 
-Available `airlock explain` topics: `sandbox`, `shims`, `seatbelt`, `landlock`, `ssh`, `worktree`.
+Available `airlock explain` topics: `sandbox`, `shims`, `seatbelt`, `landlock`, `ssh`, `worktree`, `profiles`, `strict-home`, `egress`.
 
 ---
 

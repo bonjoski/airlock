@@ -42,14 +42,17 @@ func TestDoctor_RunAllChecks(t *testing.T) {
 		if res.Title == "" {
 			t.Errorf("Result %s has empty Title", res.ID)
 		}
-		if res.Status != StatusPass && res.Status != StatusWarn && res.Status != StatusFail {
+		if res.Status != StatusPass && res.Status != StatusConfined && res.Status != StatusSkipped && res.Status != StatusWarn && res.Status != StatusFail {
 			t.Errorf("Result %s has invalid Status: %q", res.ID, res.Status)
 		}
 	}
 
-	if report.Passed+report.Warnings+report.Failures != len(report.Results) {
-		t.Errorf("Status count mismatch: %d passed, %d warnings, %d failures vs %d total results",
-			report.Passed, report.Warnings, report.Failures, len(report.Results))
+	if report.Passed+report.Confined+report.Skipped+report.Warnings+report.Failures != len(report.Results) {
+		t.Errorf("Status count mismatch: %d passed, %d confined, %d skipped, %d warnings, %d failures vs %d total results",
+			report.Passed, report.Confined, report.Skipped, report.Warnings, report.Failures, len(report.Results))
+	}
+	if report.PostureSummary == nil {
+		t.Error("Expected PostureSummary to be populated")
 	}
 }
 
@@ -502,24 +505,92 @@ func TestDoctor_CheckStoragePermissions_EcosystemCaches(t *testing.T) {
 	results := CheckStoragePermissions(ctx, opts)
 
 	expectedCaches := []string{
+		"storage-npm-cache",
 		"storage-pnpm-store",
+		"storage-pip-cache",
+		"storage-uv-cache",
+		"storage-cargo-cache",
+		"storage-go-modcache",
 		"storage-maven-cache",
 		"storage-gradle-cache",
 		"storage-nuget-cache",
 		"storage-gem-cache",
-		"storage-swiftpm-cache",
+		"storage-swift-pm-cache",
 		"storage-cocoapods-cache",
 		"storage-helm-cache",
 	}
 
-	foundMap := make(map[string]bool)
+	foundMap := make(map[string]CheckResult)
 	for _, res := range results {
-		foundMap[res.ID] = true
+		foundMap[res.ID] = res
 	}
 
 	for _, expectedID := range expectedCaches {
-		if !foundMap[expectedID] {
+		res, ok := foundMap[expectedID]
+		if !ok {
 			t.Errorf("Expected %s check in CheckStoragePermissions", expectedID)
+			continue
 		}
+		if res.Status != StatusSkipped {
+			t.Errorf("Expected absent cache %s to report StatusSkipped (not false-green PASS), got %s", expectedID, res.Status)
+		}
+	}
+}
+
+func TestDoctor_NestedSandboxConfinedHealthy(t *testing.T) {
+	ctx := context.Background()
+	tempDir := t.TempDir()
+	nested := true
+
+	opts := Options{
+		WorkspaceRoot:  tempDir,
+		HomeDir:        tempDir,
+		ScratchBase:    tempDir,
+		GOOS:           "darwin",
+		GOARCH:         "arm64",
+		NestedOverride: &nested,
+	}
+
+	report, err := RunChecks(ctx, opts)
+	if err != nil {
+		t.Fatalf("RunChecks nested failed: %v", err)
+	}
+	if !report.NestedSandbox {
+		t.Fatalf("expected NestedSandbox=true")
+	}
+	if !report.Healthy {
+		t.Fatalf("expected nested sandbox doctor report to stay Healthy (exit 0), failures=%d", report.Failures)
+	}
+
+	foundConfined := false
+	for _, res := range report.Results {
+		if res.ID == "sandbox-system-trust" {
+			if res.Status != StatusConfined {
+				t.Errorf("expected sandbox-system-trust to emit CONFINED in nested sandbox, got %s", res.Status)
+			}
+			if strings.Contains(res.Details, "com.apple.trustd.agent") {
+				t.Errorf("default Details should hide Mach internals behind --why, got: %q", res.Details)
+			}
+			if !strings.Contains(res.WhyDetails, "com.apple.trustd.agent") {
+				t.Errorf("expected WhyDetails to carry Mach details for --why, got: %q", res.WhyDetails)
+			}
+			foundConfined = true
+		}
+	}
+	if runtime.GOOS == "darwin" && !foundConfined {
+		t.Error("expected sandbox-system-trust result on darwin")
+	}
+
+	defaultOut := report.FormatTerminalWithOptions(false, false)
+	if strings.Contains(defaultOut, "com.apple.trustd.agent") {
+		t.Errorf("default doctor output leaked Mach internals without --why:\n%s", defaultOut)
+	}
+	if !strings.Contains(defaultOut, "[Posture Summary]") {
+		t.Errorf("expected [Posture Summary] in doctor output:\n%s", defaultOut)
+	}
+
+	whyOut := report.FormatTerminalWithOptions(false, true)
+	if runtime.GOOS == "darwin" && !strings.Contains(whyOut, "com.apple.trustd.agent") {
+		t.Errorf("expected --why doctor output to include Mach details:\n%s", whyOut)
 	}
 }
