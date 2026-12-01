@@ -57,6 +57,8 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 		return runInit(args[1:], stdout, stderr)
 	case "config":
 		return runConfig(args[1:], stdout, stderr)
+	case "policy":
+		return runPolicy(args[1:], stdout, stderr)
 	case "shim":
 		return runShim(args[1:], stdout, stderr)
 	case "doctor":

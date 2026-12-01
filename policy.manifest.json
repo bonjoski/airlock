@@ -1,0 +1,220 @@
+{
+  "$schema": "https://bonjoski.dev/schemas/ppms-v1.json",
+  "manifest_version": "1.0",
+  "epvp_version": "1.0",
+  "tool": "airlock",
+  "display_name": "Airlock Tier-1 Kernel Sandbox",
+  "version": "0.13.3",
+  "description": "Sub-15ms zero-trust workstation sandbox for AI coding agents using Apple Seatbelt, Landlock LSM, and seccomp.",
+  "category": "isolation_runtime",
+  "documentation_url": "https://github.com/bonjoski/airlock/blob/main/README.md",
+  "schema": {
+    "type": "object",
+    "required": ["profile_mode"],
+    "additionalProperties": false,
+    "properties": {
+      "profile_mode": {
+        "type": "string",
+        "enum": ["strict", "read-only", "permissive"],
+        "enum_order": ["strict", "read-only", "permissive"],
+        "default": "strict",
+        "description": "Kernel sandbox enforcement profile mode",
+        "merge_strategy": "most_restrictive",
+        "ui": {
+          "widget": "select",
+          "label": "Sandbox Profile",
+          "help": "Strict mode enforces write isolation and default-deny credential boundaries"
+        }
+      },
+      "blocked_syscalls": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[a-z0-9_]{1,64}$"
+        },
+        "default": [
+          "ptrace",
+          "process_vm_writev",
+          "reboot",
+          "sys_chroot",
+          "setuid",
+          "setgid",
+          "kexec_load",
+          "mount"
+        ],
+        "description": "Syscalls denied via Landlock LSM / seccomp / Seatbelt",
+        "merge_strategy": "union",
+        "ui": {
+          "widget": "tag_list",
+          "label": "Blocked Syscalls"
+        }
+      },
+      "restricted_paths": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": [
+          "~/.ssh",
+          "~/.aws",
+          "~/.gnupg",
+          "~/.kube/config",
+          "~/.docker/config.json",
+          "/etc/shadow",
+          "~/Library/Keychains"
+        ],
+        "description": "Filesystem paths concealed or write-protected inside the sandbox",
+        "merge_strategy": "union",
+        "ui": {
+          "widget": "path_list",
+          "label": "Restricted Paths"
+        }
+      },
+      "allowed_worktree_dirs": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": ["."],
+        "description": "Workspace directories explicitly writable by confined processes",
+        "merge_strategy": "intersection",
+        "ui": {
+          "widget": "path_list",
+          "label": "Allowed Worktree Directories"
+        }
+      },
+      "block_loopback_net": {
+        "type": "boolean",
+        "default": true,
+        "description": "Block loopback network access to prevent localhost sidecar escapes",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Block Localhost / Loopback"
+        }
+      },
+      "deny_network_egress": {
+        "type": "boolean",
+        "default": false,
+        "description": "Deny all outbound network egress (airgapped execution)",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Deny Network Egress"
+        }
+      },
+      "strict_home": {
+        "type": "boolean",
+        "default": false,
+        "description": "Flip macOS Seatbelt $HOME confinement from denylist to default-deny allowlist",
+        "merge_strategy": "fail_closed_or",
+        "ui": {
+          "widget": "checkbox",
+          "label": "Strict Default-Deny $HOME"
+        }
+      },
+      "max_startup_ms": {
+        "type": "integer",
+        "minimum": 5,
+        "maximum": 500,
+        "default": 15,
+        "description": "Maximum tolerated cold-start sandbox latency in milliseconds",
+        "merge_strategy": "min",
+        "ui": {
+          "widget": "number",
+          "label": "Max Startup Latency (ms)"
+        }
+      },
+      "strip_env_vars": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+        },
+        "default": [
+          "LD_PRELOAD",
+          "DYLD_INSERT_LIBRARIES",
+          "LD_LIBRARY_PATH"
+        ],
+        "description": "Dangerous loader and runtime environment variables scrubbed prior to exec",
+        "merge_strategy": "union",
+        "ui": {
+          "widget": "tag_list",
+          "label": "Stripped Environment Variables"
+        }
+      }
+    }
+  },
+  "defaults": {
+    "baseline": {
+      "profile_mode": "strict",
+      "blocked_syscalls": [
+        "ptrace",
+        "process_vm_writev",
+        "reboot",
+        "sys_chroot",
+        "setuid",
+        "setgid",
+        "kexec_load",
+        "mount"
+      ],
+      "restricted_paths": [
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.kube/config",
+        "~/.docker/config.json",
+        "/etc/shadow",
+        "~/Library/Keychains"
+      ],
+      "allowed_worktree_dirs": ["."],
+      "block_loopback_net": true,
+      "deny_network_egress": false,
+      "strict_home": false,
+      "max_startup_ms": 15,
+      "strip_env_vars": [
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "LD_LIBRARY_PATH"
+      ]
+    },
+    "hardened": {
+      "profile_mode": "strict",
+      "blocked_syscalls": [
+        "ptrace",
+        "process_vm_writev",
+        "reboot",
+        "sys_chroot",
+        "setuid",
+        "setgid",
+        "kexec_load",
+        "mount",
+        "io_uring_setup"
+      ],
+      "restricted_paths": [
+        "~/.ssh",
+        "~/.aws",
+        "~/.gnupg",
+        "~/.kube/config",
+        "~/.docker/config.json",
+        "/etc/shadow",
+        "~/Library/Keychains",
+        "~/.locksmith",
+        "~/.config"
+      ],
+      "allowed_worktree_dirs": ["."],
+      "block_loopback_net": true,
+      "deny_network_egress": true,
+      "strict_home": true,
+      "max_startup_ms": 10,
+      "strip_env_vars": [
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "BASH_ENV",
+        "ENV"
+      ]
+    }
+  }
+}

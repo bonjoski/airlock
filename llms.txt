@@ -17,6 +17,7 @@
 - `airlock run [flags] -- <command> [args...]` (alias: `exec`): Execute a command under kernel confinement. Supports `--profile`, `--strict-home`, `--airgap`, `--allow-egress`, `--dry-run`, `--config`, `--json`, `--why`, `--quiet`.
 - `airlock profile [list|show <name>] [--json] [--quiet]` (alias: `profiles`): List built-in profiles or inspect full network/filesystem/vetting rules for a profile.
 - `airlock vet [--strict] [--dir <path>] [--profile <name>] [--config <path>] [--sbpl <path>] [--json] [--why] [-- <command>]`: Run Argus supply-chain inspection and Siren hard-boundary profile linting (exits `30` on findings).
+- `airlock policy <manifest|validate> [--json|--stdin]`: Emit Airlock's canonical PPMS v1 policy manifest JSON or validate EPVP v1 policy blocks fail-closed via stdin.
 - `airlock audit [list|tail|stats|export|prune] [flags]`: Query (`audit list --limit 20`), stream (`audit tail`), aggregate (`audit stats`), export (`audit export`), or prune (`audit prune --older-than 30d`) `~/.airlock/audit.log`.
 - `airlock config [validate|show] [--config <path>] [--json] [--quiet]`: Validate `airlock.yaml` guardrails or display effective configuration.
 - `airlock shim [install|uninstall|list|status] [--target <dir>] [--json] [--quiet]`: Manage transparent `$PATH` shims and inspect activation status.

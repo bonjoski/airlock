@@ -55,7 +55,7 @@ airlock/
 
 ## 4. Inter-Repo IPC Contracts & Wire Protocols
 
-- **CLI Protocol:** Invoked by Fabrial as Tier 1 engine via `airlock run --profile <profile> -- <command>`.
+- **CLI Protocol:** Invoked by Fabrial as Tier 1 engine via `airlock run --profile <profile> -- <command>`, and supports PPMS v1 / EPVP v1 introspection & delegated validation via `airlock policy manifest --json` and `airlock policy validate --stdin`.
 - **Canonical Exit Codes (Reconciled across Binary, `AGENTS.md`, and `llms.txt`):**
   - `0`: Success (including `--help`, `version`, `explain`, healthy or `CONFINED`-only `doctor`).
   - `1`: Runtime / unhealthy `doctor` / generic tool error.

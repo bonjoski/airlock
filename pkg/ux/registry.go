@@ -190,6 +190,13 @@ func CommandRegistry() []CommandSpec {
 			Summary: "Run Argus supply-chain analysis and Siren hard-boundary profile linting (exits 30 on findings)",
 		},
 		{
+			Name:        "policy",
+			Group:       GroupPolicyAndAudit,
+			Usage:       "airlock policy <manifest|validate> [--json|--stdin]",
+			Summary:     "Emit canonical PPMS v1 policy manifest or validate EPVP v1 policy blocks via stdin",
+			Subcommands: []string{"manifest", "validate"},
+		},
+		{
 			Name:        "audit",
 			Group:       GroupPolicyAndAudit,
 			Usage:       "airlock audit [list|tail|stats|export|prune] [flags]",
