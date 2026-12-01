@@ -540,6 +540,16 @@ func TestDoctor_CheckStoragePermissions_EcosystemCaches(t *testing.T) {
 func TestDoctor_NestedSandboxConfinedHealthy(t *testing.T) {
 	ctx := context.Background()
 	tempDir := t.TempDir()
+	if runtime.GOOS != "darwin" {
+		fakeBin := filepath.Join(tempDir, "fakebin")
+		if err := os.MkdirAll(fakeBin, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fakeBin, "sandbox-exec"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	}
 	nested := true
 
 	opts := Options{
