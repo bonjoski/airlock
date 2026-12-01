@@ -16,8 +16,8 @@ var (
 	// ErrSecretLeakageDetected is returned by FailClosedWireGuard if unredacted secrets escape.
 	ErrSecretLeakageDetected = errors.New("fail-closed wire guard: unredacted secret detected in outbound payload")
 
-	validPlaceholderRe      = regexp.MustCompile(`^\[SECRET_REF_[0-9a-f]{16}\]$`)
-	embeddedPlaceholderRe   = regexp.MustCompile(`\[SECRET_REF_[0-9a-f]{16}\]`)
+	validPlaceholderRe    = regexp.MustCompile(`^\[SECRET_REF_[0-9a-f]{16}\]$`)
+	embeddedPlaceholderRe = regexp.MustCompile(`\[SECRET_REF_[0-9a-f]{16}\]`)
 )
 
 // SecretPattern defines a regex pattern paired with an identification label.
