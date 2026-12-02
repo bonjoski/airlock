@@ -131,10 +131,10 @@ func runVet(args []string, stdout, stderr io.Writer) int {
 			ffe := buildSirenFixForwardError(sirenFindings)
 			if *jsonOut {
 				payload := struct {
-					ExitCode        int                  `json:"exit_code"`
-					BlockExecution  bool                 `json:"block_execution"`
-					SirenFindings   []vet.SirenFinding   `json:"siren_findings"`
-					FixForwardError *ux.FixForwardError  `json:"fix_forward_error"`
+					ExitCode        int                 `json:"exit_code"`
+					BlockExecution  bool                `json:"block_execution"`
+					SirenFindings   []vet.SirenFinding  `json:"siren_findings"`
+					FixForwardError *ux.FixForwardError `json:"fix_forward_error"`
 				}{
 					ExitCode:        vet.SirenExitCode,
 					BlockExecution:  true,

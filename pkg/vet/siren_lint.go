@@ -17,8 +17,8 @@ const SirenExitCode = 30
 // SirenFinding describes a single sandbox misconfiguration anti-pattern discovered
 // by static post-compilation linting of Seatbelt SBPL, Landlock, or declarative policy.
 type SirenFinding struct {
-	RuleID         string `json:"rule_id"`   // e.g. "AIRLOCK-SIREN-001"
-	Severity       string `json:"severity"`  // "critical", "high"
+	RuleID         string `json:"rule_id"`  // e.g. "AIRLOCK-SIREN-001"
+	Severity       string `json:"severity"` // "critical", "high"
 	Location       string `json:"location"`
 	Summary        string `json:"summary"`
 	RemediationCmd string `json:"remediation_cmd"`

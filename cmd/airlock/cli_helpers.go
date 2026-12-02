@@ -52,10 +52,10 @@ func argsWantWhy(args []string) bool {
 }
 
 // parseFlagSet is the unified UB-CLI-v2 flag parser shared by every Airlock subcommand.
-// - Intercepts flag.ErrHelp, prints POSIX --double-dash help to STDOUT, and returns (true, 0).
-// - Routes unknown/malformed flags to ux.FixForwardError on STDERR (JSON if --json or
-//   AIRLOCK_OUTPUT=json, else calm <=3 lines) and returns (true, 2).
-// - Returns (false, 0) when parsing succeeds and command execution should continue.
+//   - Intercepts flag.ErrHelp, prints POSIX --double-dash help to STDOUT, and returns (true, 0).
+//   - Routes unknown/malformed flags to ux.FixForwardError on STDERR (JSON if --json or
+//     AIRLOCK_OUTPUT=json, else calm <=3 lines) and returns (true, 2).
+//   - Returns (false, 0) when parsing succeeds and command execution should continue.
 func parseFlagSet(fs *flag.FlagSet, args []string, stdout, stderr io.Writer, usageHeader, remediationCmd string) (bool, int) {
 	fs.SetOutput(io.Discard)
 	err := fs.Parse(args)

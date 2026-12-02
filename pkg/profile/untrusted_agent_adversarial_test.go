@@ -225,9 +225,9 @@ func TestUntrustedAgent_AdversarialValidateKeylessProxyAddr(t *testing.T) {
 
 func TestUntrustedAgent_SeatbeltPersistenceAndWANDeny(t *testing.T) {
 	sb, err := GenerateUntrustedAgentSeatbelt(seatbelt.Params{
-		UserHome:      "/Users/devuser",
-		WorkspaceRoot: "/Users/devuser/code/untrusted",
-		ScratchDir:    "/tmp/airlock-ua-scratch",
+		UserHome:       "/Users/devuser",
+		WorkspaceRoot:  "/Users/devuser/code/untrusted",
+		ScratchDir:     "/tmp/airlock-ua-scratch",
 		AllowDirectNet: true, // Attempted direct net MUST be overridden to WAN=DENY
 	}, UntrustedAgentConfig{
 		WorkDir: "/Users/devuser/code/untrusted",
