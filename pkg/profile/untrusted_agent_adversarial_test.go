@@ -2,6 +2,7 @@ package profile
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -65,7 +66,7 @@ func TestUntrustedAgent_AdversarialEnvScrubAndPathShadowing(t *testing.T) {
 	envMap := envToMap(cleaned)
 
 	// 1. Verify immutable PATH replaces trojan/writable directories
-	wantPath := strings.Join(UntrustedAgentDefaultPATH, ":")
+	wantPath := strings.Join(UntrustedAgentDefaultPATH, string(os.PathListSeparator))
 	if envMap["PATH"] != wantPath {
 		t.Fatalf("PATH shadowing not neutralized: got %q, want %q", envMap["PATH"], wantPath)
 	}
