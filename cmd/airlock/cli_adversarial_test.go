@@ -538,6 +538,7 @@ func TestAdversarial_ProfileDefaults_AndParity(t *testing.T) {
 	// audit prune --older-than 7d
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 	auditDir := filepath.Join(fakeHome, ".airlock")
 	_ = os.MkdirAll(auditDir, 0755)
 	oldRec := `{"timestamp":"` + time.Now().UTC().Add(-30*24*time.Hour).Format(time.RFC3339) + `","type":"execution","command":"npm","exit_code":0}`

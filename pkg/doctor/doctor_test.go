@@ -545,7 +545,13 @@ func TestDoctor_NestedSandboxConfinedHealthy(t *testing.T) {
 		if err := os.MkdirAll(fakeBin, 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(fakeBin, "sandbox-exec"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
+		sandboxExecName := "sandbox-exec"
+		sandboxExecBody := "#!/bin/sh\nexit 0\n"
+		if runtime.GOOS == "windows" {
+			sandboxExecName = "sandbox-exec.bat"
+			sandboxExecBody = "@exit /b 0\r\n"
+		}
+		if err := os.WriteFile(filepath.Join(fakeBin, sandboxExecName), []byte(sandboxExecBody), 0700); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("PATH", fakeBin+string(os.PathListSeparator)+os.Getenv("PATH"))

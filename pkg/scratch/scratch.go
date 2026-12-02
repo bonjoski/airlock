@@ -208,7 +208,18 @@ func (m *DefaultManager) Cleanup() error {
 		if lock != nil {
 			_ = lock.Unlock()
 		}
-		return os.RemoveAll(root)
+		// On Windows, a concurrent ScavengeOrphans probe may briefly hold an open
+		// directory or .lock handle after Unlock(), causing transient Access is denied
+		// or already-removed races. Retry briefly and treat NotExist as clean.
+		var rmErr error
+		for attempt := 0; attempt < 20; attempt++ {
+			rmErr = os.RemoveAll(root)
+			if rmErr == nil || os.IsNotExist(rmErr) {
+				return nil
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return rmErr
 	}
 
 	// On Unix, keep the advisory lock held while unlinking root so concurrent scavengers
