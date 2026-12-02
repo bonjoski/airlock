@@ -550,17 +550,25 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 			if baseHome == "" || target == "" {
 				return
 			}
-			rel, relErr := filepath.Rel(baseHome, target)
-			if relErr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			baseClean := path.Clean(filepath.ToSlash(baseHome))
+			targetClean := path.Clean(filepath.ToSlash(target))
+			if targetClean == baseClean {
 				return
 			}
-			cur := filepath.Dir(target)
-			for cur != "" && cur != baseHome && cur != "/" && cur != "." {
+			prefix := baseClean + "/"
+			if baseClean == "/" {
+				prefix = "/"
+			}
+			if !strings.HasPrefix(targetClean, prefix) {
+				return
+			}
+			cur := path.Dir(targetClean)
+			for cur != "" && cur != baseClean && cur != "/" && cur != "." {
 				if _, seen := ancestorSet[cur]; !seen {
 					ancestorSet[cur] = struct{}{}
 					rawAncestors = append(rawAncestors, cur)
 				}
-				parent := filepath.Dir(cur)
+				parent := path.Dir(cur)
 				if parent == cur {
 					break
 				}
@@ -635,7 +643,7 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		return "", fmt.Errorf("seatbelt: failed to execute template: %w", err)
 	}
 
-	return buf.String(), nil
+	return strings.ReplaceAll(buf.String(), "\r\n", "\n"), nil
 }
 
 // GenerateMCP renders the dedicated MCP server wrapper Seatbelt profile.
