@@ -164,3 +164,86 @@ func TestMaskSupportedAccessFS(t *testing.T) {
 		t.Errorf("ABI 0 should return 0, got %x", v0)
 	}
 }
+
+func TestBuildDevAgentRuleset_AdversarialAncestorAndSocketBypasses(t *testing.T) {
+	rs := BuildDevAgentRuleset(Config{
+		WorkspaceRoot: "/home/dev/work/app",
+		ScratchDir:    "/tmp/scratch",
+		UserHome:      "/home/dev",
+		ExtraAllowRead: []string{
+			"/",
+			"~",
+			"/home/dev",
+			"/home/dev/.config",
+			"~/.config",
+			"/home/dev/.cargo",
+			"/home/dev/.gem",
+			"/home/dev/Library",
+			"/home/dev/Library/Application Support",
+			"/var/run",
+			"/home/dev/work/app/.env.local",
+			"/home/dev/work/app/.env",
+			"/home/dev/safe-readonly-data",
+		},
+		ExtraAllowWrite: []string{
+			"/home/dev/.cursor",
+			"/home/dev/.config",
+			"/home/dev/work/app/.env.production",
+			"/home/dev/safe-write-cache",
+		},
+		AllowedUnixSockets: []string{
+			"/var/run/docker.sock",
+			"/run/docker.sock",
+			"/run",
+			"/var/run",
+			"/tmp/airlock-safe.sock",
+		},
+	})
+
+	forbidden := map[string]bool{
+		"/":                                     true,
+		"~":                                     true,
+		"/home/dev":                             true,
+		"/home/dev/.config":                     true,
+		"~/.config":                             true,
+		"/home/dev/.cargo":                      true,
+		"/home/dev/.gem":                        true,
+		"/home/dev/Library":                     true,
+		"/home/dev/Library/Application Support": true,
+		"/var/run":                              true,
+		"/run":                                  true,
+		"/run/docker.sock":                      true,
+		"/home/dev/work/app/.env.local":         true,
+		"/home/dev/work/app/.env":               true,
+		"/home/dev/.cursor":                     true,
+		"/home/dev/work/app/.env.production":    true,
+		"/var/run/docker.sock":                  true,
+	}
+	allowedSeen := map[string]bool{}
+	for _, r := range rs.Rules {
+		if forbidden[r.Path] {
+			t.Errorf("FAIL-OPEN: forbidden/ancestor path %q leaked into Landlock ruleset", r.Path)
+		}
+		allowedSeen[r.Path] = true
+	}
+	for _, want := range []string{"/home/dev/safe-readonly-data", "/home/dev/safe-write-cache", "/tmp/airlock-safe.sock"} {
+		if !allowedSeen[want] {
+			t.Errorf("expected legitimate extra path %q to remain allowed", want)
+		}
+	}
+
+	// Empty UserHome must STILL reject traversal (..), /home/dev, /home/dev/.config, /run/docker.sock, and ExtraDenyRead targets
+	emptyHomeRS := BuildDevAgentRuleset(Config{
+		WorkspaceRoot:   "/home/dev/work/app",
+		ExtraDenyRead:   []string{"/opt/secret-corp"},
+		ExtraAllowRead:  []string{"..", "../..", "/home/dev", "/home/dev/.config", "/opt/secret-corp", "/home/dev/.azure"},
+		ExtraAllowWrite: []string{"/run/docker.sock", "/home/dev/.locksmith"},
+	})
+	for _, r := range emptyHomeRS.Rules {
+		for _, bad := range []string{"..", "../..", "/home/dev", "/home/dev/.config", "/opt/secret-corp", "/home/dev/.azure", "/run/docker.sock", "/home/dev/.locksmith"} {
+			if r.Path == bad {
+				t.Errorf("FAIL-OPEN (empty UserHome): forbidden path %q leaked into Landlock ruleset", bad)
+			}
+		}
+	}
+}

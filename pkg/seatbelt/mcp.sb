@@ -5,6 +5,7 @@
 
 (define workspace-root (if (param "WORKSPACE_ROOT") (param "WORKSPACE_ROOT") "{{.WorkspaceRoot}}"))
 (define scratch-dir (if (param "SCRATCH_DIR") (param "SCRATCH_DIR") "{{.ScratchDir}}"))
+(define user-home (if (param "HOME") (param "HOME") "{{.UserHome}}"))
 
 ;; 1. Core Process Lifecycle & System Discovery
 (allow process-fork)
@@ -86,6 +87,10 @@
 {{range .ExtraAllowWrite}}
 (allow file-write* (subpath "{{.}}"))
 {{end}}
+{{range .AllowedUnixSockets}}
+;; Whitelisted Unix Domain Socket filesystem access (placed BEFORE Section 5b denies so denies always win)
+(allow file-read* file-write* (literal "{{.}}") (subpath "{{.}}"))
+{{end}}
 
 ;; 5b. High-Precedence Credential, Secret & Metadata Denials (AIR-01 / AIR-05 / RFC-2026-11-28-72)
 (deny file-read* file-write* file-link
@@ -104,6 +109,12 @@
   (subpath "{{.UserHome}}/.oci")
   (subpath "{{.UserHome}}/.claude")
   (subpath "{{.UserHome}}/.codex")
+  (subpath "{{.UserHome}}/.cursor")
+  (subpath "{{.UserHome}}/.vscode")
+  (subpath "{{.UserHome}}/.gemini")
+  (subpath "{{.UserHome}}/.antigravity")
+  (subpath "{{.UserHome}}/.config/Cursor")
+  (subpath "{{.UserHome}}/.config/Code")
   (subpath "{{.UserHome}}/Library/Keychains")
   (subpath "{{.UserHome}}/Library/Cookies")
   (subpath "{{.UserHome}}/Library/Safari")
@@ -111,6 +122,9 @@
   (subpath "{{.UserHome}}/Library/Application Support/BraveSoftware")
   (subpath "{{.UserHome}}/Library/Application Support/Arc")
   (subpath "{{.UserHome}}/Library/Application Support/Firefox")
+  (subpath "{{.UserHome}}/Library/Application Support/Cursor")
+  (subpath "{{.UserHome}}/Library/Application Support/Code")
+  (subpath "{{.UserHome}}/Library/Application Support/Antigravity")
   (literal "{{.UserHome}}/.npmrc")
   (subpath "{{.UserHome}}/.npmrc")
   (literal "{{.UserHome}}/.pypirc")
@@ -160,6 +174,12 @@
   (subpath "{{.UserHomeData}}/.oci")
   (subpath "{{.UserHomeData}}/.claude")
   (subpath "{{.UserHomeData}}/.codex")
+  (subpath "{{.UserHomeData}}/.cursor")
+  (subpath "{{.UserHomeData}}/.vscode")
+  (subpath "{{.UserHomeData}}/.gemini")
+  (subpath "{{.UserHomeData}}/.antigravity")
+  (subpath "{{.UserHomeData}}/.config/Cursor")
+  (subpath "{{.UserHomeData}}/.config/Code")
   (subpath "{{.UserHomeData}}/Library/Keychains")
   (subpath "{{.UserHomeData}}/Library/Cookies")
   (subpath "{{.UserHomeData}}/Library/Safari")
@@ -167,6 +187,9 @@
   (subpath "{{.UserHomeData}}/Library/Application Support/BraveSoftware")
   (subpath "{{.UserHomeData}}/Library/Application Support/Arc")
   (subpath "{{.UserHomeData}}/Library/Application Support/Firefox")
+  (subpath "{{.UserHomeData}}/Library/Application Support/Cursor")
+  (subpath "{{.UserHomeData}}/Library/Application Support/Code")
+  (subpath "{{.UserHomeData}}/Library/Application Support/Antigravity")
   (literal "{{.UserHomeData}}/.npmrc")
   (subpath "{{.UserHomeData}}/.npmrc")
   (literal "{{.UserHomeData}}/.pypirc")
@@ -200,8 +223,73 @@
   (literal "{{.UserHomeData}}/.profile"))
 {{end}}
 
+;; Parameterized -D HOME=... core credential, shell, browser & PolinRider IDE store lockdown (AIR-01 / RFC-2026-11-27-67)
 (deny file-read* file-write* file-link
-  (regex #"^(/System/Volumes/Data)?/(Users|home)/[^/]+/(\.(ssh|aws|gnupg|kube|docker|fabrial|locksmith|npmrc|pypirc|netrc|git-credentials|azure|terraform\.d|vault-token|oci|pgpass|my\.cnf|s3cfg|boto|claude|codex|zsh_history|bash_history|psql_history|rediscli_history|zshenv|zprofile|zshrc|bashrc|bash_profile|profile|config/gh|config/gcloud|config/opencode|cargo/credentials|gem/credentials)|Library/(Keychains|Cookies|Safari|Application Support/(Google/Chrome|BraveSoftware|Arc|Firefox)))"))
+  (subpath (string-append user-home "/.ssh"))
+  (subpath (string-append user-home "/.aws"))
+  (subpath (string-append user-home "/.gnupg"))
+  (subpath (string-append user-home "/.kube"))
+  (subpath (string-append user-home "/.docker"))
+  (subpath (string-append user-home "/.fabrial"))
+  (subpath (string-append user-home "/.locksmith"))
+  (subpath (string-append user-home "/.config/gh"))
+  (subpath (string-append user-home "/.config/gcloud"))
+  (subpath (string-append user-home "/.config/opencode"))
+  (subpath (string-append user-home "/.azure"))
+  (subpath (string-append user-home "/.terraform.d"))
+  (subpath (string-append user-home "/.oci"))
+  (subpath (string-append user-home "/.claude"))
+  (subpath (string-append user-home "/.codex"))
+  (subpath (string-append user-home "/Library/Keychains"))
+  (subpath (string-append user-home "/Library/Cookies"))
+  (subpath (string-append user-home "/Library/Safari"))
+  (subpath (string-append user-home "/Library/Application Support/Google/Chrome"))
+  (subpath (string-append user-home "/Library/Application Support/BraveSoftware"))
+  (subpath (string-append user-home "/Library/Application Support/Arc"))
+  (subpath (string-append user-home "/Library/Application Support/Firefox"))
+  (literal (string-append user-home "/.vault-token"))
+  (subpath (string-append user-home "/.vault-token"))
+  (literal (string-append user-home "/.pgpass"))
+  (subpath (string-append user-home "/.pgpass"))
+  (literal (string-append user-home "/.my.cnf"))
+  (subpath (string-append user-home "/.my.cnf"))
+  (literal (string-append user-home "/.s3cfg"))
+  (subpath (string-append user-home "/.s3cfg"))
+  (literal (string-append user-home "/.boto"))
+  (subpath (string-append user-home "/.boto"))
+  (literal (string-append user-home "/.zsh_history"))
+  (literal (string-append user-home "/.bash_history"))
+  (literal (string-append user-home "/.psql_history"))
+  (literal (string-append user-home "/.rediscli_history"))
+  (literal (string-append user-home "/.zshenv"))
+  (literal (string-append user-home "/.zprofile"))
+  (literal (string-append user-home "/.zshrc"))
+  (literal (string-append user-home "/.bashrc"))
+  (literal (string-append user-home "/.bash_profile"))
+  (literal (string-append user-home "/.profile"))
+  (literal (string-append user-home "/.git-credentials"))
+  (subpath (string-append user-home "/.git-credentials"))
+  (literal (string-append user-home "/.netrc"))
+  (subpath (string-append user-home "/.netrc"))
+  (literal (string-append user-home "/.npmrc"))
+  (subpath (string-append user-home "/.npmrc"))
+  (literal (string-append user-home "/.pypirc"))
+  (subpath (string-append user-home "/.pypirc"))
+  (literal (string-append user-home "/.gem/credentials"))
+  (literal (string-append user-home "/.cargo/credentials"))
+  (literal (string-append user-home "/.cargo/credentials.toml"))
+  (subpath (string-append user-home "/.cursor"))
+  (subpath (string-append user-home "/.vscode"))
+  (subpath (string-append user-home "/.gemini"))
+  (subpath (string-append user-home "/.antigravity"))
+  (subpath (string-append user-home "/Library/Application Support/Cursor"))
+  (subpath (string-append user-home "/Library/Application Support/Code"))
+  (subpath (string-append user-home "/Library/Application Support/Antigravity"))
+  (subpath (string-append user-home "/.config/Cursor"))
+  (subpath (string-append user-home "/.config/Code")))
+
+(deny file-read* file-write* file-link
+  (regex #"^(/System/Volumes/Data)?/(Users|home)/[^/]+/(\.(ssh|aws|gnupg|kube|docker|fabrial|locksmith|npmrc|pypirc|netrc|git-credentials|azure|terraform\.d|vault-token|oci|pgpass|my\.cnf|s3cfg|boto|claude|codex|cursor|vscode|gemini|antigravity|zsh_history|bash_history|psql_history|rediscli_history|zshenv|zprofile|zshrc|bashrc|bash_profile|profile|config/gh|config/gcloud|config/opencode|config/[Cc]ursor|config/[Cc]ode|cargo/credentials|gem/credentials)|Library/(Keychains|Cookies|Safari|Application Support/(Google/Chrome|BraveSoftware|Arc|Firefox|[Cc]ursor|[Cc]ode|[Aa]ntigravity)))"))
 
 (deny file-read* file-write* file-link
   (literal "/var/run/docker.sock")
@@ -256,7 +344,6 @@
 {{if .AllowedUnixSockets}}
 {{range .AllowedUnixSockets}}
 (allow network-outbound (literal "{{.}}") (subpath "{{.}}"))
-(allow file-read* file-write* (literal "{{.}}") (subpath "{{.}}"))
 {{end}}
 {{end}}
 

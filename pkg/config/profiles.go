@@ -89,8 +89,50 @@ var AgentDefaultAllowDomains = []string{
 	"api.github.com",
 }
 
+// InfoStealerDefaultDenyPaths enumerates credential dotfiles and IDE/agent secret stores
+// targeted by PolinRider / Contagious Interview info-stealers (RFC-2026-11-27-67).
+var InfoStealerDefaultDenyPaths = []string{
+	"~/.git-credentials",
+	"~/.netrc",
+	"~/.npmrc",
+	"~/.pypirc",
+	"~/.gem/credentials",
+	"~/.cargo/credentials",
+	"~/.cargo/credentials.toml",
+	"~/.cursor",
+	"~/.vscode",
+	"~/.gemini",
+	"~/.antigravity",
+	"~/Library/Application Support/Cursor",
+	"~/Library/Application Support/Code",
+	"~/Library/Application Support/Antigravity",
+	"~/.config/Cursor",
+	"~/.config/Code",
+	"/run/docker.sock",
+}
+
+func appendUniquePaths(base []string, extra ...[]string) []string {
+	seen := make(map[string]struct{}, len(base))
+	out := make([]string, 0, len(base))
+	for _, p := range base {
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	for _, group := range extra {
+		for _, p := range group {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
 // AgentDefaultDenyPaths defines forbidden host credential directories.
-var AgentDefaultDenyPaths = []string{
+var AgentDefaultDenyPaths = appendUniquePaths([]string{
 	"~/.ssh",
 	"~/.aws",
 	"~/.gnupg",
@@ -99,7 +141,7 @@ var AgentDefaultDenyPaths = []string{
 	"/var/run/docker.sock",
 	".env",
 	".env.*",
-}
+}, InfoStealerDefaultDenyPaths)
 
 // AgentDefaultSecrets lists credentials dynamically leased via Locksmith ETX.
 var AgentDefaultSecrets = []string{
@@ -110,7 +152,7 @@ var AgentDefaultSecrets = []string{
 }
 
 // DevAgentDefaultDenyPaths defines forbidden host credential directories for dev-agent.
-var DevAgentDefaultDenyPaths = []string{
+var DevAgentDefaultDenyPaths = appendUniquePaths([]string{
 	"~/.ssh",
 	"~/.aws",
 	"~/.gnupg",
@@ -120,7 +162,7 @@ var DevAgentDefaultDenyPaths = []string{
 	"/var/run/docker.sock",
 	".env",
 	".env.*",
-}
+}, InfoStealerDefaultDenyPaths)
 
 // DevAgentDefaultSecrets lists credentials dynamically leased via Locksmith ETX for dev-agent.
 var DevAgentDefaultSecrets = []string{
@@ -132,7 +174,7 @@ var DevAgentDefaultSecrets = []string{
 
 // UntrustedAgentDefaultDenyPaths defines forbidden host credential directories, SSH persistence,
 // shell rc files, LaunchAgents, and cron paths for untrusted-agent (RFC-2026-11-27-70).
-var UntrustedAgentDefaultDenyPaths = []string{
+var UntrustedAgentDefaultDenyPaths = appendUniquePaths([]string{
 	"~/.ssh",
 	"~/.ssh/authorized_keys",
 	"~/.aws",
@@ -154,10 +196,10 @@ var UntrustedAgentDefaultDenyPaths = []string{
 	"/var/run/docker.sock",
 	".env",
 	".env.*",
-}
+}, InfoStealerDefaultDenyPaths)
 
 // MCPGatewayDefaultDenyPaths defines forbidden host credential directories for mcp-gateway (CVE-2026-125926).
-var MCPGatewayDefaultDenyPaths = []string{
+var MCPGatewayDefaultDenyPaths = appendUniquePaths([]string{
 	"~/.ssh",
 	"~/.aws",
 	"~/.gnupg",
@@ -168,7 +210,7 @@ var MCPGatewayDefaultDenyPaths = []string{
 	"/var/run/docker.sock",
 	".env",
 	".env.*",
-}
+}, InfoStealerDefaultDenyPaths)
 
 // WebWorkerDefaultShellDenials defines forbidden shell and scripting runtimes for web-worker (AntiFox defense).
 var WebWorkerDefaultShellDenials = []string{
@@ -229,6 +271,9 @@ func GetBuiltinProfile(name string) (*Config, error) {
 	case ProfileAirgap:
 		cfg := DefaultConfig()
 		cfg.Network.Airgap = true
+		cfg.Filesystem.DenyRead = make([]string, len(DevAgentDefaultDenyPaths))
+		copy(cfg.Filesystem.DenyRead, DevAgentDefaultDenyPaths)
+		cfg.Filesystem.DenyWrite = append(append([]string(nil), DevAgentDefaultDenyPaths...), ".git")
 		return cfg, nil
 
 	case ProfileAgent:
@@ -354,7 +399,10 @@ func GetBuiltinProfile(name string) (*Config, error) {
 		cfg.Filesystem.DenyRead = make([]string, 0, len(DevAgentDefaultDenyPaths)+len(WebWorkerDefaultShellDenials))
 		cfg.Filesystem.DenyRead = append(cfg.Filesystem.DenyRead, DevAgentDefaultDenyPaths...)
 		cfg.Filesystem.DenyRead = append(cfg.Filesystem.DenyRead, WebWorkerDefaultShellDenials...)
-		cfg.Filesystem.DenyWrite = append([]string{".git"}, WebWorkerDefaultShellDenials...)
+		cfg.Filesystem.DenyWrite = make([]string, 0, len(DevAgentDefaultDenyPaths)+len(WebWorkerDefaultShellDenials)+1)
+		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyWrite, DevAgentDefaultDenyPaths...)
+		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyWrite, ".git")
+		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyWrite, WebWorkerDefaultShellDenials...)
 
 		// 3. Static Analysis: Mandatory pre-execution AST inspection via Argus
 		cfg.Vetting.Enable = true

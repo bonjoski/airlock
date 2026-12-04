@@ -13,16 +13,16 @@ Historically, macOS Seatbelt profiles started with `(allow file-read*)` followed
 - `~/.locksmith` (`ssh_keys.json` and local UDS sockets)
 - Shell histories & persistence rc files (`~/.zsh_history`, `~/.bash_history`, `~/.psql_history`, `~/.rediscli_history`, `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, `~/.bashrc`, `~/.bash_profile`, `~/.profile`)
 - Infrastructure & database credentials (`~/.azure`, `~/.terraform.d`, `~/.vault-token`, `~/.oci`, `~/.pgpass`, `~/.my.cnf`, `~/.s3cfg`, `~/.boto`, `~/.git-credentials`, `~/.cargo/credentials.toml`, `~/.gem/credentials`)
-- AI agent & browser/keychain stores (`~/.claude`, `~/.codex`, `~/.config/opencode`, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/Safari`, Chrome/Arc/Brave/Firefox profiles)
+- AI agent, IDE & browser/keychain stores (`~/.claude`, `~/.codex`, `~/.cursor`, `~/.vscode`, `~/.gemini`, `~/.antigravity`, `~/.config/{opencode,Cursor,Code}`, `~/Library/Application Support/{Cursor,Code,Antigravity}`, `~/Library/Keychains`, `~/Library/Cookies`, `~/Library/Safari`, Chrome/Arc/Brave/Firefox profiles) — verified by Siren Rule #13 (`AIRLOCK-SIREN-013`)
 - Any newly installed CLI tool's custom dotfile in `$HOME`
 
 ---
 
 ## 2. Immediate Default Denials (All Profiles)
 
-Airlock now unconditionally denies `file-read* file-write* file-link` across **both** `{{.UserHome}}` and the macOS APFS data volume alias `/System/Volumes/Data/Users/<user>` (plus a defense-in-depth fallback regex and Linux Bubblewrap read-only masks) for all of the paths above across `standard`, `dev-agent`, `mcp`, and `untrusted-agent` profiles.
+Airlock now unconditionally denies `file-read* file-write* file-link` across **both** `{{.UserHome}}` and the macOS APFS data volume alias `/System/Volumes/Data/Users/<user>` (plus a parameterized `-D HOME=...` block, a defense-in-depth fallback regex, and Linux Bubblewrap read-only masks) for all of the paths above across `standard`, `dev-agent`, `mcp`, and `untrusted-agent` profiles.
 
-Whitelisted Unix domain sockets explicitly declared via `allowed_unix_sockets` remain accessible because Seatbelt emits socket allow rules strictly after Section 5b.
+Whitelisted Unix domain sockets explicitly declared via `allowed_unix_sockets` are validated fail-closed against forbidden/ancestor paths and have their filesystem access emitted strictly **before** Section 5b so credential and Docker socket denials always win under Seatbelt's last-match-wins precedence.
 
 ---
 

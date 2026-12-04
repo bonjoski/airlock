@@ -4,7 +4,9 @@ package landlock
 
 import (
 	"errors"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 )
 
@@ -118,20 +120,144 @@ var DevAgentDefaultDenyPaths = []string{
 	"~/.aws",
 	"~/.gnupg",
 	"~/.kube",
+	"~/.docker",
+	"~/.fabrial",
+	"~/.locksmith",
+	"~/.azure",
+	"~/.terraform.d",
+	"~/.oci",
+	"~/.claude",
+	"~/.codex",
 	"~/.config/gh",
 	"~/.config/gcloud",
+	"~/.config/opencode",
+	"~/.vault-token",
+	"~/.pgpass",
+	"~/.my.cnf",
+	"~/.s3cfg",
+	"~/.boto",
+	"~/.zsh_history",
+	"~/.bash_history",
+	"~/.psql_history",
+	"~/.rediscli_history",
+	"~/.git-credentials",
+	"~/.netrc",
+	"~/.npmrc",
+	"~/.pypirc",
+	"~/.gem/credentials",
+	"~/.cargo/credentials",
+	"~/.cargo/credentials.toml",
+	"~/.cursor",
+	"~/.vscode",
+	"~/.gemini",
+	"~/.antigravity",
+	"~/Library/Application Support/Cursor",
+	"~/Library/Application Support/Code",
+	"~/Library/Application Support/Antigravity",
+	"~/.config/Cursor",
+	"~/.config/Code",
 	"/var/run/docker.sock",
+	"/run/docker.sock",
 	".env",
 	".env.*",
+}
+
+var landlockHomeAncestorRe = regexp.MustCompile(`^(/system/volumes/data)?/(users|home)/[^/]+(/(\.config|\.cargo|\.gem|library|library/application support))?$`)
+
+// IsPathDenied checks fail-closed whether candidate targets or is an ancestor of any
+// denied credential, IDE store, .env, traversal, or privileged runtime socket path.
+func IsPathDenied(candidate, userHome string, denyPaths []string) bool {
+	raw := strings.TrimSpace(candidate)
+	if raw == "" {
+		return true
+	}
+	raw = strings.ReplaceAll(raw, "\\", "/")
+	// Reject any parent traversal segment before cleaning (prevents ".." / "../foo")
+	for _, seg := range strings.Split(strings.ToLower(raw), "/") {
+		if seg == ".." || seg == ".env" || strings.HasPrefix(seg, ".env.") {
+			return true
+		}
+	}
+
+	cleanHome := ""
+	if trimmed := strings.TrimSpace(userHome); trimmed != "" {
+		cleanHome = strings.ToLower(strings.TrimSuffix(path.Clean(strings.ReplaceAll(trimmed, "\\", "/")), "/"))
+	}
+	if cleanHome != "" {
+		if raw == "~" {
+			raw = cleanHome
+		} else if strings.HasPrefix(raw, "~/") {
+			raw = cleanHome + "/" + raw[2:]
+		}
+	}
+	norm := strings.ToLower(path.Clean(raw))
+	if norm != "/" {
+		norm = strings.TrimSuffix(norm, "/")
+	}
+	// Reject filesystem root, home root, /root, /private, relative ".", systemd /run & /var/run ancestors, or UserHome ancestors
+	switch norm {
+	case "", "/", "~", ".", "..", "/users", "/home", "/root", "/root/.config", "/root/.cargo", "/root/.gem",
+		"/system", "/system/volumes", "/system/volumes/data",
+		"/system/volumes/data/users", "/system/volumes/data/home",
+		"/private", "/var", "/var/run", "/var/run/docker.sock", "/private/var", "/private/var/run", "/private/var/run/docker.sock",
+		"/run", "/run/docker.sock",
+		"~/.config", "~/.cargo", "~/.gem", "~/library", "~/library/application support":
+		return true
+	}
+	if cleanHome != "" && (norm == cleanHome || strings.HasPrefix(cleanHome, norm+"/")) {
+		return true
+	}
+	// Even when userHome is empty, block home roots and direct credential/IDE ancestor dirs
+	if landlockHomeAncestorRe.MatchString(norm) {
+		return true
+	}
+	for _, deny := range denyPaths {
+		dRaw := strings.ReplaceAll(strings.TrimSpace(deny), "\\", "/")
+		if dRaw == "" || dRaw == ".env" || dRaw == ".env.*" {
+			continue
+		}
+		var fullDeny, relDeny string
+		if strings.HasPrefix(dRaw, "~/") {
+			relDeny = strings.ToLower(strings.TrimPrefix(dRaw, "~/"))
+			if cleanHome != "" {
+				fullDeny = strings.ToLower(path.Clean(cleanHome + "/" + relDeny))
+			}
+		} else if strings.HasPrefix(dRaw, "/") {
+			fullDeny = strings.ToLower(path.Clean(dRaw))
+		} else {
+			relDeny = strings.ToLower(dRaw)
+		}
+		if fullDeny != "" {
+			if norm == fullDeny || strings.HasPrefix(norm, fullDeny+"/") || strings.HasPrefix(fullDeny, norm+"/") {
+				return true
+			}
+		}
+		if relDeny != "" {
+			if norm == relDeny || strings.HasSuffix(norm, "/"+relDeny) || strings.Contains(norm, "/"+relDeny+"/") {
+				return true
+			}
+			if strings.HasPrefix(norm, "~/") {
+				candRel := strings.TrimPrefix(norm, "~/")
+				if candRel == relDeny || strings.HasPrefix(candRel, relDeny+"/") || strings.HasPrefix(relDeny, candRel+"/") {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // BuildDevAgentRuleset synthesizes a fail-closed Landlock policy for the dev-agent profile.
 // In Landlock's model, any path not explicitly granted access is denied by the kernel.
 // Host secrets (~/.ssh, ~/.aws, etc.) are omitted from all rule allowances.
 func BuildDevAgentRuleset(cfg Config) *Ruleset {
+	denyList := append([]string(nil), DevAgentDefaultDenyPaths...)
+	if len(cfg.ExtraDenyRead) > 0 {
+		denyList = append(denyList, cfg.ExtraDenyRead...)
+	}
 	rs := &Ruleset{
 		HandledAccessFS: AccessFSAll,
-		DenyPaths:       append([]string(nil), DevAgentDefaultDenyPaths...),
+		DenyPaths:       denyList,
 		WorkspaceRoot:   cfg.WorkspaceRoot,
 		ScratchDir:      cfg.ScratchDir,
 	}
@@ -192,10 +318,11 @@ func BuildDevAgentRuleset(cfg Config) *Ruleset {
 		Access: AccessFSAll,
 	})
 
-	// 5. Extra allowances
+	// 5. Extra allowances (filtered against DenyPaths to prevent privilege escalation,
+	// including exact, descendant, ancestor, home/root, traversal, .env.*, and socket bypasses)
 	for _, p := range cfg.ExtraAllowRead {
 		cleaned := strings.TrimSpace(p)
-		if cleaned != "" {
+		if cleaned != "" && !IsPathDenied(cleaned, cfg.UserHome, rs.DenyPaths) {
 			rs.Rules = append(rs.Rules, PathRule{
 				Path:   cleaned,
 				Access: AccessFSRead,
@@ -204,7 +331,7 @@ func BuildDevAgentRuleset(cfg Config) *Ruleset {
 	}
 	for _, p := range cfg.ExtraAllowWrite {
 		cleaned := strings.TrimSpace(p)
-		if cleaned != "" {
+		if cleaned != "" && !IsPathDenied(cleaned, cfg.UserHome, rs.DenyPaths) {
 			rs.Rules = append(rs.Rules, PathRule{
 				Path:   cleaned,
 				Access: AccessFSAll,
@@ -213,7 +340,7 @@ func BuildDevAgentRuleset(cfg Config) *Ruleset {
 	}
 	for _, sock := range cfg.AllowedUnixSockets {
 		cleaned := strings.TrimSpace(sock)
-		if cleaned != "" {
+		if cleaned != "" && !IsPathDenied(cleaned, cfg.UserHome, rs.DenyPaths) {
 			rs.Rules = append(rs.Rules, PathRule{
 				Path:   cleaned,
 				Access: AccessFSAll,

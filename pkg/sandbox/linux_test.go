@@ -405,3 +405,182 @@ func TestLinuxEngine_BuildBwrapArgs_WebWorker(t *testing.T) {
 		t.Errorf("web-worker bwrap args missing --tmpfs for scratch: %s", argsStr)
 	}
 }
+
+func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing.T) {
+	tempDir := t.TempDir()
+	sc, err := scratch.New(tempDir)
+	if err != nil {
+		t.Fatalf("failed to initialize scratch manager: %v", err)
+	}
+	defer sc.Cleanup()
+
+	filter := seccomp.NewFilter()
+	seccompFile, err := filter.CreateFilterFile("amd64")
+	if err != nil {
+		t.Fatalf("failed to create seccomp filter file: %v", err)
+	}
+	defer func() {
+		_ = seccompFile.Close()
+		_ = os.Remove(seccompFile.Name())
+	}()
+
+	mockHome := filepath.Join(tempDir, "home")
+	_ = os.MkdirAll(filepath.Join(mockHome, ".ssh"), 0700)
+	_ = os.MkdirAll(filepath.Join(mockHome, ".cursor"), 0700)
+
+	for _, prof := range []string{"mcp", "mcp-gateway", "untrusted-agent", "dev-agent"} {
+		eng := &LinuxEngine{
+			opts: Options{
+				WorkspaceRoot: filepath.Join(tempDir, "workspace"),
+				Profile:       prof,
+			},
+			bwrapPath: "/usr/bin/bwrap",
+			seccomp:   filter,
+			cacheMgr:  cache.NewManager(),
+		}
+		args, err := eng.BuildBwrapArgs(sc, seccompFile, mockHome)
+		if err != nil {
+			t.Fatalf("profile %s BuildBwrapArgs failed: %v", prof, err)
+		}
+		fileMask := filepath.Join(sc.Root(), ".airlock_secret_mask")
+		for i := 0; i+2 < len(args); i++ {
+			if args[i] == "--ro-bind-try" && args[i+1] == fileMask {
+				target := args[i+2]
+				base := filepath.Base(target)
+				if base == ".ssh" || base == ".aws" || base == ".cursor" || base == ".vscode" || base == "cron.d" {
+					t.Errorf("profile %s bound regular file mask %q onto directory target %q (causes ENOTDIR on Linux bwrap)", prof, fileMask, target)
+				}
+			}
+		}
+
+		// Verify macOS-only /Library/ targets are omitted on Linux and nested files precede parent dirs (prevents EROFS/EACCES)
+		if prof == "untrusted-agent" {
+			authKeysIdx, sshDirIdx := -1, -1
+			for i, a := range args {
+				slash := filepath.ToSlash(a)
+				if strings.Contains(slash, "/Library/Application Support") ||
+					strings.Contains(slash, "/Library/Keychains") ||
+					strings.Contains(slash, "/Library/LaunchAgents") ||
+					strings.Contains(slash, "/Library/Cookies") ||
+					strings.Contains(slash, "/Library/Safari") {
+					t.Errorf("untrusted-agent Linux bwrap args leaked macOS-only mask path %q", a)
+				}
+				if strings.HasSuffix(slash, "/.ssh/authorized_keys") {
+					authKeysIdx = i
+				}
+				if strings.HasSuffix(slash, "/.ssh") {
+					sshDirIdx = i
+				}
+			}
+			if authKeysIdx == -1 || sshDirIdx == -1 || authKeysIdx > sshDirIdx {
+				t.Errorf("untrusted-agent must mount ~/.ssh/authorized_keys BEFORE ~/.ssh (got authKeysIdx=%d sshDirIdx=%d)", authKeysIdx, sshDirIdx)
+			}
+		}
+	}
+
+	// Forbidden unix socket (/var/run/docker.sock, /run/docker.sock, /private, /tmp, WorkspaceRoot, untrusted-agent /etc/ld.so.preload) and ExtraAllowRead/Write MUST fail closed
+	wsDir := filepath.Join(tempDir, "workspace")
+	for _, badSock := range []string{"/var/run/docker.sock", "/run/docker.sock", "/private", "/tmp", wsDir, "/etc/ld.so.preload"} {
+		eng := &LinuxEngine{
+			opts: Options{
+				WorkspaceRoot:      wsDir,
+				Profile:            "untrusted-agent",
+				AllowedUnixSockets: []string{badSock},
+			},
+			bwrapPath: "/usr/bin/bwrap",
+			seccomp:   filter,
+			cacheMgr:  cache.NewManager(),
+		}
+		if _, err := eng.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+			t.Errorf("FAIL-OPEN: LinuxEngine.BuildBwrapArgs accepted forbidden unix socket %q", badSock)
+		}
+	}
+	for _, badExtra := range []string{"/var/run/docker.sock", "/run/docker.sock", mockHome, filepath.Join(mockHome, ".ssh")} {
+		engR := &LinuxEngine{
+			opts:      Options{WorkspaceRoot: filepath.Join(tempDir, "workspace"), ExtraAllowRead: []string{badExtra}},
+			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
+		}
+		if _, err := engR.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+			t.Errorf("FAIL-OPEN: LinuxEngine.BuildBwrapArgs accepted forbidden ExtraAllowRead %q", badExtra)
+		}
+		engW := &LinuxEngine{
+			opts:      Options{WorkspaceRoot: filepath.Join(tempDir, "workspace"), ExtraAllowWrite: []string{badExtra}},
+			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
+		}
+		if _, err := engW.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+			t.Errorf("FAIL-OPEN: LinuxEngine.BuildBwrapArgs accepted forbidden ExtraAllowWrite %q", badExtra)
+		}
+	}
+
+	// Nil scratch context MUST return error (never panic)
+	engNilSC := &LinuxEngine{
+		opts:      Options{WorkspaceRoot: wsDir},
+		bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
+	}
+	if _, err := engNilSC.BuildBwrapArgs(nil, seccompFile, mockHome); err == nil {
+		t.Errorf("FAIL-OPEN: BuildBwrapArgs accepted nil scratch context")
+	}
+
+	// Symlinked parent + nonexistent leaf targeting ~/.ssh/future_key MUST fail closed
+	symParent := filepath.Join(tempDir, "sym_to_ssh")
+	if err := os.Symlink(filepath.Join(mockHome, ".ssh"), symParent); err == nil {
+		engSym := &LinuxEngine{
+			opts:      Options{WorkspaceRoot: wsDir, ExtraAllowRead: []string{filepath.Join(symParent, "future_key")}},
+			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
+		}
+		if _, err := engSym.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+			t.Errorf("FAIL-OPEN: symlinked parent + nonexistent leaf into ~/.ssh bypassed validateExtraPath")
+		}
+	}
+
+	// Relative AllowedUnixSockets and CacheDir MUST fail closed
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{
+		{"relative-socket", Options{WorkspaceRoot: wsDir, AllowedUnixSockets: []string{"rel/app.sock"}}},
+		{"relative-cache", Options{WorkspaceRoot: wsDir, CacheDir: "rel/cache"}},
+	} {
+		eng := &LinuxEngine{opts: tc.opts, bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager()}
+		if _, err := eng.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+			t.Errorf("FAIL-OPEN: %s accepted relative path", tc.name)
+		}
+	}
+
+	// Symlinked WorkspaceRoot with ExtraAllowRead == WorkspaceRoot MUST NOT falsely fail,
+	// CacheDir == WorkspaceRoot MUST NOT remount WorkspaceRoot read-only,
+	// a second symlink alias (wsAlias -> realWS) in ExtraAllowWrite MUST NOT emit an unmasked RW bind,
+	// and a socket pointing into WorkspaceRoot/.git MUST fail closed.
+	realWS := filepath.Join(tempDir, "real_ws")
+	_ = os.MkdirAll(filepath.Join(realWS, ".git"), 0755)
+	symWS := filepath.Join(tempDir, "sym_ws")
+	wsAlias := filepath.Join(tempDir, "ws_alias")
+	symGit := filepath.Join(tempDir, "sym_git")
+	if err := os.Symlink(realWS, symWS); err == nil {
+		_ = os.Symlink(realWS, wsAlias)
+		_ = os.Symlink(filepath.Join(realWS, ".git"), symGit)
+		engWS := &LinuxEngine{
+			opts:      Options{WorkspaceRoot: symWS, ExtraAllowRead: []string{symWS, realWS}, ExtraAllowWrite: []string{wsAlias, realWS}, CacheDir: symWS},
+			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
+		}
+		gotArgs, err := engWS.BuildBwrapArgs(sc, seccompFile, mockHome)
+		if err != nil {
+			t.Errorf("unexpected error for symlinked WorkspaceRoot == ExtraAllowRead/CacheDir: %v", err)
+		}
+		for i := 0; i+2 < len(gotArgs); i++ {
+			if gotArgs[i] == "--ro-bind-try" && gotArgs[i+1] == symWS && gotArgs[i+2] == symWS {
+				t.Errorf("CacheDir == WorkspaceRoot erroneously remounted workspace read-only")
+			}
+			if (gotArgs[i] == "--bind-try" || gotArgs[i] == "--ro-bind-try") && (gotArgs[i+1] == wsAlias || gotArgs[i+1] == realWS) {
+				t.Errorf("FAIL-OPEN: symlink/resolved workspace alias %q emitted second unmasked mount", gotArgs[i+1])
+			}
+		}
+		engSockGit := &LinuxEngine{
+			opts:      Options{WorkspaceRoot: symWS, AllowedUnixSockets: []string{symGit}},
+			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
+		}
+		if _, err := engSockGit.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+			t.Errorf("FAIL-OPEN: AllowedUnixSockets accepted symlink into WorkspaceRoot/.git")
+		}
+	}
+}

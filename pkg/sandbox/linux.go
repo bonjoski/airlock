@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/bonjoski/airlock/pkg/cache"
+	"github.com/bonjoski/airlock/pkg/config"
 	"github.com/bonjoski/airlock/pkg/env"
+	"github.com/bonjoski/airlock/pkg/landlock"
 	"github.com/bonjoski/airlock/pkg/profile"
 	"github.com/bonjoski/airlock/pkg/proxy"
 	"github.com/bonjoski/airlock/pkg/pty"
@@ -193,11 +195,93 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		args = append(args, "--unshare-net")
 	}
 
-	// Whitelisted Unix Domain Sockets (CVE-2026-25253: explicit IPC whitelist)
-	for _, sock := range l.opts.AllowedUnixSockets {
-		if sock != "" {
-			args = append(args, "--bind-try", sock, sock)
+	// Build unified deny list for ExtraAllowRead / ExtraAllowWrite / AllowedUnixSockets validation
+	effectiveDenies := append([]string(nil), landlock.DevAgentDefaultDenyPaths...)
+	effectiveDenies = append(effectiveDenies, l.opts.ExtraDenyRead...)
+	effectiveDenies = append(effectiveDenies, l.opts.ExtraDenyWrite...)
+	isUntrustedProfile := strings.EqualFold(l.opts.Profile, "untrusted-agent") || strings.EqualFold(l.opts.Profile, "untrusted_agent")
+	if isUntrustedProfile {
+		effectiveDenies = append(effectiveDenies, profile.UntrustedAgentDefaultDenyPaths...)
+	}
+	resolveBestEffort := func(target string) string {
+		if target == "" {
+			return target
 		}
+		cleaned := filepath.Clean(target)
+		if r, err := filepath.EvalSymlinks(cleaned); err == nil && r != "" {
+			return r
+		}
+		cur := cleaned
+		var tail []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return cleaned
+			}
+			tail = append([]string{filepath.Base(cur)}, tail...)
+			cur = parent
+			if r, err := filepath.EvalSymlinks(cur); err == nil && r != "" {
+				parts := append([]string{r}, tail...)
+				return filepath.Join(parts...)
+			}
+		}
+	}
+	isAncestorOrEqual := func(cand, target string) bool {
+		if cand == "" || target == "" {
+			return false
+		}
+		c := strings.ToLower(strings.TrimSuffix(filepath.ToSlash(filepath.Clean(cand)), "/"))
+		t := strings.ToLower(strings.TrimSuffix(filepath.ToSlash(filepath.Clean(target)), "/"))
+		if c == "" {
+			c = "/"
+		}
+		return c == t || strings.HasPrefix(t, c+"/")
+	}
+	if sc == nil {
+		return nil, fmt.Errorf("sandbox: scratch context is required")
+	}
+	resolvedWS := resolveBestEffort(l.opts.WorkspaceRoot)
+	normWS := strings.ToLower(strings.TrimSuffix(filepath.ToSlash(filepath.Clean(l.opts.WorkspaceRoot)), "/"))
+	normResolvedWS := strings.ToLower(strings.TrimSuffix(filepath.ToSlash(filepath.Clean(resolvedWS)), "/"))
+	scRoot := sc.Root()
+	resolvedScRoot := resolveBestEffort(scRoot)
+	validateExtraPath := func(raw, resolved string, isSocket, isWrite bool) error {
+		if !filepath.IsAbs(resolved) {
+			return fmt.Errorf("sandbox: relative path %q rejected fail-closed", raw)
+		}
+		candidates := []string{resolved}
+		if evalPath := resolveBestEffort(resolved); evalPath != resolved {
+			candidates = append(candidates, evalPath)
+		}
+		for _, c := range candidates {
+			normC := strings.ToLower(strings.TrimSuffix(filepath.ToSlash(filepath.Clean(c)), "/"))
+			if isSocket && (normC == "/tmp" || normC == "/private/tmp") {
+				return fmt.Errorf("sandbox: forbidden unix socket path %q rejected fail-closed", raw)
+			}
+			// Reject WorkspaceRoot equal/ancestor/descendant overmounts for sockets (prevents shadowing .git RO & .env masks or binding WorkspaceRoot/.git)
+			if isSocket && (isAncestorOrEqual(c, l.opts.WorkspaceRoot) || isAncestorOrEqual(c, resolvedWS) ||
+				isAncestorOrEqual(l.opts.WorkspaceRoot, c) || isAncestorOrEqual(resolvedWS, c)) {
+				return fmt.Errorf("sandbox: forbidden unix socket path %q overlapping workspace rejected fail-closed", raw)
+			}
+			if !isSocket && normC != normWS && normC != normResolvedWS &&
+				(isAncestorOrEqual(c, l.opts.WorkspaceRoot) || isAncestorOrEqual(c, resolvedWS)) {
+				return fmt.Errorf("sandbox: forbidden ancestor path %q of workspace rejected fail-closed", raw)
+			}
+			// Reject scratch root equal/ancestor/descendant (protects .canaries.json / .lock / masks)
+			if scRoot != "" {
+				if isAncestorOrEqual(c, scRoot) || isAncestorOrEqual(c, resolvedScRoot) ||
+					isAncestorOrEqual(scRoot, c) || isAncestorOrEqual(resolvedScRoot, c) {
+					return fmt.Errorf("sandbox: forbidden path %q overlapping scratch root rejected fail-closed", raw)
+				}
+			}
+			if isUntrustedProfile && isWrite && (normC == "/etc" || strings.HasPrefix(normC, "/etc/")) {
+				return fmt.Errorf("sandbox: forbidden untrusted-agent write path %q rejected fail-closed", raw)
+			}
+			if config.IsForbiddenPath(c) || landlock.IsPathDenied(c, userHome, effectiveDenies) {
+				return fmt.Errorf("sandbox: forbidden path %q rejected fail-closed", raw)
+			}
+		}
+		return nil
 	}
 
 	// System Toolchains & Runtimes (Read-Only)
@@ -246,17 +330,36 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		"--chdir", chdirTarget,
 	)
 
-	// Git Metadata Protection (V-03: Workspace Poisoning Prevention)
-	gitDir := filepath.Join(l.opts.WorkspaceRoot, ".git")
-	args = append(args, "--ro-bind-try", gitDir, gitDir)
-
-	// Workspace Secret Masking (V-04: Read Denial via 0000 unreadable file or /dev/null)
+	// Idempotent 0000 unreadable file mask (O_EXCL + Perm()==0 fail-closed against pre-planted symlinks/permissive files)
 	unreadableMask := filepath.Join(sc.Root(), ".airlock_secret_mask")
-	if err := os.WriteFile(unreadableMask, []byte{}, 0000); err == nil {
-		secrets, _ := FindWorkspaceSecrets(l.opts.WorkspaceRoot)
-		for _, secretPath := range secrets {
-			args = append(args, "--ro-bind", unreadableMask, secretPath)
+	if f, openErr := os.OpenFile(unreadableMask, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0000); openErr == nil {
+		_ = f.Close()
+		if err := os.Chmod(unreadableMask, 0000); err != nil {
+			return nil, fmt.Errorf("sandbox: failed to enforce 0000 permissions on unreadable file mask: %w", err)
 		}
+	} else if os.IsExist(openErr) {
+		fi, statErr := os.Lstat(unreadableMask)
+		if statErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0 {
+			return nil, fmt.Errorf("sandbox: unreadable file mask path is not a 0000 regular file")
+		}
+	} else {
+		return nil, fmt.Errorf("sandbox: failed to create unreadable file mask: %w", openErr)
+	}
+
+	// Whitelisted Unix Domain Sockets (RW --bind-try; mounted AFTER base /tmp and system dirs,
+	// validated with isWrite=true so untrusted-agent /etc/* writes are blocked fail-closed)
+	for _, sock := range l.opts.AllowedUnixSockets {
+		cleanedSock := strings.TrimSpace(sock)
+		if cleanedSock == "" {
+			continue
+		}
+		if strings.HasPrefix(cleanedSock, "~/") && userHome != "" {
+			cleanedSock = filepath.Join(userHome, cleanedSock[2:])
+		}
+		if err := validateExtraPath(sock, cleanedSock, true, true); err != nil {
+			return nil, err
+		}
+		args = append(args, "--bind-try", cleanedSock, cleanedSock)
 	}
 
 	// Read-Only Host Package Caches (V-12: Prevents Cold Cache Penalty)
@@ -283,7 +386,19 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		}
 	}
 
-	// Extra allowed read paths
+	isInsideOrEqualWS := func(p string) bool {
+		if l.opts.WorkspaceRoot == "" {
+			return false
+		}
+		for _, c := range []string{p, resolveBestEffort(p)} {
+			if isAncestorOrEqual(l.opts.WorkspaceRoot, c) || isAncestorOrEqual(resolvedWS, c) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Extra allowed read paths (fail-closed against forbidden credentials, sockets, and ancestors)
 	for _, p := range l.opts.ExtraAllowRead {
 		cleaned := strings.TrimSpace(p)
 		if cleaned == "" {
@@ -294,20 +409,31 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		} else if !filepath.IsAbs(cleaned) {
 			cleaned = filepath.Join(l.opts.WorkspaceRoot, cleaned)
 		}
-		// Skip if already within workspace root (which is already mounted)
-		rel, err := filepath.Rel(l.opts.WorkspaceRoot, cleaned)
-		if err == nil && !strings.HasPrefix(rel, "..") && rel != ".." {
+		if err := validateExtraPath(p, cleaned, false, false); err != nil {
+			return nil, err
+		}
+		// Skip if raw or symlink-resolved target is equal to or inside workspace root (prevents unmasked alias mounts)
+		if isInsideOrEqualWS(cleaned) {
 			continue
 		}
 		args = append(args, "--dir", cleaned, "--ro-bind-try", cleaned, cleaned)
 	}
 
-	// Mount CacheDir if provided
-	if l.opts.CacheDir != "" {
-		args = append(args, "--dir", l.opts.CacheDir, "--ro-bind-try", l.opts.CacheDir, l.opts.CacheDir)
+	// Mount CacheDir if provided (trimmed, ~-expanded, and validated fail-closed matching macOS engine)
+	if cacheDir := strings.TrimSpace(l.opts.CacheDir); cacheDir != "" {
+		if strings.HasPrefix(cacheDir, "~/") && userHome != "" {
+			cacheDir = filepath.Join(userHome, cacheDir[2:])
+		}
+		if err := validateExtraPath(l.opts.CacheDir, cacheDir, false, false); err != nil {
+			return nil, err
+		}
+		// Never remount the workspace (or any symlink alias/descendant of it) read-only via CacheDir
+		if !isInsideOrEqualWS(cacheDir) {
+			args = append(args, "--dir", cacheDir, "--ro-bind-try", cacheDir, cacheDir)
+		}
 	}
 
-	// Extra allowed write paths
+	// Extra allowed write paths (fail-closed against forbidden credentials, sockets, and ancestors)
 	for _, p := range l.opts.ExtraAllowWrite {
 		cleaned := strings.TrimSpace(p)
 		if cleaned == "" {
@@ -318,12 +444,31 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		} else if !filepath.IsAbs(cleaned) {
 			cleaned = filepath.Join(l.opts.WorkspaceRoot, cleaned)
 		}
-		// Skip if already within workspace root (which is already mounted read-write)
-		rel, err := filepath.Rel(l.opts.WorkspaceRoot, cleaned)
-		if err == nil && !strings.HasPrefix(rel, "..") && rel != ".." {
+		if err := validateExtraPath(p, cleaned, false, true); err != nil {
+			return nil, err
+		}
+		// Skip if raw or symlink-resolved target is equal to or inside workspace root (prevents unmasked RW alias exposing .git/.env)
+		if isInsideOrEqualWS(cleaned) {
 			continue
 		}
 		args = append(args, "--dir", cleaned, "--bind-try", cleaned, cleaned)
+	}
+
+	// High-Precedence Workspace Protections (placed strictly AFTER all extra/socket mounts so
+	// no overmount can ever shadow .git read-only protection or workspace .env secret masks):
+	// Git Metadata Protection (V-03: Workspace Poisoning Prevention)
+	gitDir := filepath.Join(l.opts.WorkspaceRoot, ".git")
+	args = append(args, "--ro-bind-try", gitDir, gitDir)
+
+	// Workspace Secret Masking (V-04: Read Denial via 0000 unreadable file)
+	if l.opts.WorkspaceRoot != "" {
+		secrets, err := FindWorkspaceSecrets(l.opts.WorkspaceRoot)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("sandbox: failed to enumerate workspace secrets: %w", err)
+		}
+		for _, secretPath := range secrets {
+			args = append(args, "--ro-bind", unreadableMask, secretPath)
+		}
 	}
 
 	// Seccomp-BPF Syscall Filter Attachment (Target 2 / V-05, V-09)
@@ -332,9 +477,31 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		args = append(args, "--seccomp", "3")
 	}
 
-	// Host credential masking across all profiles (AIR-05 / RFC-2026-11-28-72)
+	// Fail-closed creation of an unreadable 0000 directory mask for directory bind-mounts (prevents ENOTDIR)
+	unreadableDirMask := filepath.Join(sc.Root(), ".airlock_secret_dir_mask")
+	if err := os.Mkdir(unreadableDirMask, 0000); err != nil {
+		if !os.IsExist(err) {
+			return nil, fmt.Errorf("sandbox: failed to create unreadable dir mask: %w", err)
+		}
+		fi, statErr := os.Lstat(unreadableDirMask)
+		if statErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || fi.Mode().Perm() != 0 {
+			return nil, fmt.Errorf("sandbox: unreadable dir mask path is not a 0000 directory: %w", statErr)
+		}
+	} else if err := os.Chmod(unreadableDirMask, 0000); err != nil {
+		return nil, fmt.Errorf("sandbox: failed to enforce 0000 permissions on unreadable dir mask: %w", err)
+	}
+
+	// Host credential & profile deny masking across all profiles (AIR-05 / RFC-2026-11-28-72).
+	// Always mask Docker daemon sockets across all profiles (MS_RDONLY does not block AF_UNIX connect),
+	// and merge host secrets + profile-specific targets into a single deduplicated list so
+	// nested file targets (e.g. ~/.ssh/authorized_keys) are always mounted BEFORE parent
+	// read-only 0000 directories (e.g. ~/.ssh), preventing EROFS/EACCES startup failures.
+	maskTargets := []string{
+		"/var/run/docker.sock",
+		"/run/docker.sock",
+	}
 	if userHome != "" {
-		hostSecretPaths := []string{
+		maskTargets = append(maskTargets,
 			filepath.Join(userHome, ".ssh"),
 			filepath.Join(userHome, ".aws"),
 			filepath.Join(userHome, ".gnupg"),
@@ -359,9 +526,15 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 			filepath.Join(userHome, ".gem", "credentials"),
 			filepath.Join(userHome, ".claude"),
 			filepath.Join(userHome, ".codex"),
+			filepath.Join(userHome, ".cursor"),
+			filepath.Join(userHome, ".vscode"),
+			filepath.Join(userHome, ".gemini"),
+			filepath.Join(userHome, ".antigravity"),
 			filepath.Join(userHome, ".config", "gh"),
 			filepath.Join(userHome, ".config", "gcloud"),
 			filepath.Join(userHome, ".config", "opencode"),
+			filepath.Join(userHome, ".config", "Cursor"),
+			filepath.Join(userHome, ".config", "Code"),
 			filepath.Join(userHome, ".zsh_history"),
 			filepath.Join(userHome, ".bash_history"),
 			filepath.Join(userHome, ".psql_history"),
@@ -372,18 +545,17 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 			filepath.Join(userHome, ".bashrc"),
 			filepath.Join(userHome, ".bash_profile"),
 			filepath.Join(userHome, ".profile"),
-		}
-		for _, target := range hostSecretPaths {
-			args = append(args, "--ro-bind-try", unreadableMask, target)
-		}
+		)
 	}
 
-	// Profile-specific sandbox hardening & capability dropping
+	// Profile-specific sandbox hardening, capability dropping & target collection
 	switch {
 	case strings.EqualFold(l.opts.Profile, "mcp") || strings.EqualFold(l.opts.Profile, "mcp-wrap") || strings.EqualFold(l.opts.Profile, "mcp_wrap"):
-		args = profile.AugmentBwrapArgsForMCP(args, userHome, unreadableMask)
+		args = profile.AugmentBwrapArgsForMCPWithMasks(args, "", unreadableMask, unreadableDirMask)
+		maskTargets = append(maskTargets, profile.ExpandHomeDenyTargets(userHome, profile.MCPDefaultDenyPaths)...)
 	case strings.EqualFold(l.opts.Profile, "mcp-gateway") || strings.EqualFold(l.opts.Profile, "mcp_gateway"):
-		args = profile.AugmentBwrapArgsForMCPGateway(args, userHome, unreadableMask)
+		args = profile.AugmentBwrapArgsForMCPGatewayWithMasks(args, "", unreadableMask, unreadableDirMask)
+		maskTargets = append(maskTargets, profile.ExpandHomeDenyTargets(userHome, profile.MCPGatewayDefaultDenyPaths)...)
 	case strings.EqualFold(l.opts.Profile, "web-worker") || strings.EqualFold(l.opts.Profile, "web_worker"):
 		scratchPath := ""
 		if sc != nil {
@@ -397,12 +569,31 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 			"--ro-bind-try", unreadableMask, "/proc/kcore",
 		)
 	case strings.EqualFold(l.opts.Profile, "untrusted-agent") || strings.EqualFold(l.opts.Profile, "untrusted_agent"):
-		args = profile.AugmentBwrapArgsForUntrustedAgent(args, userHome, unreadableMask, profile.UntrustedAgentConfig{
+		args = profile.AugmentBwrapRuntimeFlagsForUntrustedAgent(args, unreadableMask, profile.UntrustedAgentConfig{
 			WorkDir:          l.opts.WorkspaceRoot,
 			AllowEgressHosts: l.opts.AllowEgressHosts,
 			KeylessProxyAddr: l.opts.KeylessProxyAddr,
 		})
+		maskTargets = append(maskTargets, profile.UntrustedAgentSystemDenyTargets()...)
+		maskTargets = append(maskTargets, profile.ExpandHomeDenyTargets(userHome, profile.UntrustedAgentDefaultDenyPaths)...)
 	}
+
+	// Filter out macOS-only ~/Library/... targets and nonexistent /etc/cron* targets on Linux
+	// (preventing EROFS inside read-only /etc on minimal Linux distros without cronie).
+	var linuxTargets []string
+	for _, t := range maskTargets {
+		slash := filepath.ToSlash(t)
+		if strings.Contains(slash, "/Library/") {
+			continue
+		}
+		if runtime.GOOS == "linux" && strings.HasPrefix(slash, "/etc/cron") {
+			if _, statErr := os.Lstat(t); os.IsNotExist(statErr) {
+				continue
+			}
+		}
+		linuxTargets = append(linuxTargets, t)
+	}
+	args = profile.AppendBwrapDenyMasks(args, linuxTargets, unreadableMask, unreadableDirMask)
 
 	// Ensure child terminates when supervisor exits
 	args = append(args, "--die-with-parent", "--")

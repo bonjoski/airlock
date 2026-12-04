@@ -3,10 +3,7 @@
 package profile
 
 import (
-	"path"
-	"path/filepath"
-	"strings"
-
+	"github.com/bonjoski/airlock/pkg/config"
 	"github.com/bonjoski/airlock/pkg/landlock"
 	"github.com/bonjoski/airlock/pkg/seatbelt"
 )
@@ -15,18 +12,8 @@ import (
 const DevAgentProfileName = "dev-agent"
 
 // DevAgentDefaultDenyPaths enumerates sensitive host directories and credential files
-// that are strictly denied read/write access under the dev-agent profile.
-var DevAgentDefaultDenyPaths = []string{
-	"~/.ssh",
-	"~/.aws",
-	"~/.gnupg",
-	"~/.kube",
-	"~/.config/gh",
-	"~/.config/gcloud",
-	"/var/run/docker.sock",
-	".env",
-	".env.*",
-}
+// that are strictly denied read/write access under the dev-agent profile (single source of truth from pkg/config).
+var DevAgentDefaultDenyPaths = append([]string(nil), config.DevAgentDefaultDenyPaths...)
 
 // DevAgentDefaultSecrets lists credentials dynamically leased via Locksmith ETX for dev-agent.
 var DevAgentDefaultSecrets = []string{
@@ -51,6 +38,12 @@ func BuildDevAgentLandlock(cfg landlock.Config) *landlock.Ruleset {
 // AugmentBwrapArgsForDevAgent appends extra Bubblewrap isolation flags required
 // for the dev-agent profile, including capability dropping and credential masking.
 func AugmentBwrapArgsForDevAgent(args []string, userHome string, unreadableMask string) []string {
+	return AugmentBwrapArgsForDevAgentWithMasks(args, userHome, unreadableMask, "")
+}
+
+// AugmentBwrapArgsForDevAgentWithMasks appends Bubblewrap isolation flags using distinct
+// file and directory masks so directory targets never trigger ENOTDIR on mount.
+func AugmentBwrapArgsForDevAgentWithMasks(args []string, userHome string, unreadableMask, unreadableDirMask string) []string {
 	// Drop dangerous capabilities (CAP_SYS_ADMIN, CAP_PTRACE, CAP_NET_RAW)
 	args = append(args,
 		"--cap-drop", "ALL",
@@ -63,15 +56,9 @@ func AugmentBwrapArgsForDevAgent(args []string, userHome string, unreadableMask 
 			"--ro-bind-try", unreadableMask, "/proc/kcore",
 		)
 
-		// Mask host credential directories in user's home
-		if userHome != "" {
-			for _, deny := range DevAgentDefaultDenyPaths {
-				if strings.HasPrefix(deny, "~/") {
-					target := path.Join(filepath.ToSlash(userHome), deny[2:])
-					args = append(args, "--ro-bind-try", unreadableMask, target)
-				}
-			}
-		}
+		// Mask host credential directories and files in user's home
+		targets := ExpandHomeDenyTargets(userHome, DevAgentDefaultDenyPaths)
+		args = AppendBwrapDenyMasks(args, targets, unreadableMask, unreadableDirMask)
 	}
 
 	return args

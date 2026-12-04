@@ -77,8 +77,23 @@ var UntrustedAgentDefaultDenyPaths = []string{
 	"~/.s3cfg",
 	"~/.boto",
 	"~/.git-credentials",
+	"~/.netrc",
+	"~/.npmrc",
+	"~/.pypirc",
+	"~/.gem/credentials",
+	"~/.cargo/credentials",
+	"~/.cargo/credentials.toml",
 	"~/.claude",
 	"~/.codex",
+	"~/.cursor",
+	"~/.vscode",
+	"~/.gemini",
+	"~/.antigravity",
+	"~/Library/Application Support/Cursor",
+	"~/Library/Application Support/Code",
+	"~/Library/Application Support/Antigravity",
+	"~/.config/Cursor",
+	"~/.config/Code",
 	"~/.zsh_history",
 	"~/.bash_history",
 	"~/.psql_history",
@@ -100,6 +115,7 @@ var UntrustedAgentDefaultDenyPaths = []string{
 	"/etc/cron.weekly",
 	"/etc/cron.monthly",
 	"/var/run/docker.sock",
+	"/run/docker.sock",
 	".env",
 	".env.*",
 }
@@ -531,9 +547,14 @@ func BuildUntrustedAgentLandlock(cfg landlock.Config, ua UntrustedAgentConfig) *
 		wsRoot = ua.WorkDir
 	}
 
+	denyList := append([]string(nil), UntrustedAgentDefaultDenyPaths...)
+	if len(cfg.ExtraDenyRead) > 0 {
+		denyList = append(denyList, cfg.ExtraDenyRead...)
+	}
+
 	rs := &landlock.Ruleset{
 		HandledAccessFS: landlock.AccessFSAll,
-		DenyPaths:       append([]string(nil), UntrustedAgentDefaultDenyPaths...),
+		DenyPaths:       denyList,
 		WorkspaceRoot:   wsRoot,
 		ScratchDir:      cfg.ScratchDir,
 	}
@@ -562,10 +583,10 @@ func BuildUntrustedAgentLandlock(cfg landlock.Config, ua UntrustedAgentConfig) *
 		})
 	}
 
-	// Filter extra allowlists strictly against forbidden credential and persistence paths
+	// Filter extra allowlists strictly against forbidden credential, persistence, and ExtraDenyRead paths
 	for _, p := range cfg.ExtraAllowRead {
 		cleaned := strings.TrimSpace(p)
-		if cleaned == "" || isUntrustedForbiddenPath(cleaned) {
+		if cleaned == "" || isUntrustedForbiddenPath(cleaned, cfg.UserHome, rs.DenyPaths) {
 			continue
 		}
 		rs.Rules = append(rs.Rules, landlock.PathRule{
@@ -575,7 +596,7 @@ func BuildUntrustedAgentLandlock(cfg landlock.Config, ua UntrustedAgentConfig) *
 	}
 	for _, p := range cfg.ExtraAllowWrite {
 		cleaned := strings.TrimSpace(p)
-		if cleaned == "" || isUntrustedForbiddenPath(cleaned) {
+		if cleaned == "" || isUntrustedForbiddenPath(cleaned, cfg.UserHome, rs.DenyPaths) {
 			continue
 		}
 		rs.Rules = append(rs.Rules, landlock.PathRule{
@@ -587,11 +608,17 @@ func BuildUntrustedAgentLandlock(cfg landlock.Config, ua UntrustedAgentConfig) *
 	return rs
 }
 
-func isUntrustedForbiddenPath(p string) bool {
+func isUntrustedForbiddenPath(p string, userHome string, denyPaths []string) bool {
 	if config.IsForbiddenPath(p) {
 		return true
 	}
+	if landlock.IsPathDenied(p, userHome, denyPaths) {
+		return true
+	}
 	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), "\\", "/"))
+	if norm == "/etc" {
+		return true
+	}
 	persistenceSubstrings := []string{
 		"authorized_keys",
 		".bashrc",
@@ -607,15 +634,28 @@ func isUntrustedForbiddenPath(p string) bool {
 			return true
 		}
 	}
-	return norm == "/" || norm == "/etc" || norm == "~"
+	return false
 }
 
-// AugmentBwrapArgsForUntrustedAgent appends Bubblewrap isolation flags for the
-// untrusted-agent profile: drops all Linux capabilities, enforces network namespace
-// detachment (WAN=DENY) when no egress/proxy is configured, masks host credentials,
-// shell persistence files, LaunchAgents, and /etc/cron*, pins immutable PATH, and
-// unsets ambient secret variables.
-func AugmentBwrapArgsForUntrustedAgent(args []string, userHome string, unreadableMask string, cfg UntrustedAgentConfig) []string {
+// UntrustedAgentSystemDenyTargets returns the non-home system persistence & socket paths
+// masked by Bubblewrap under the untrusted-agent profile.
+func UntrustedAgentSystemDenyTargets() []string {
+	return []string{
+		"/etc/crontab",
+		"/etc/cron.d",
+		"/etc/cron.daily",
+		"/etc/cron.hourly",
+		"/etc/cron.weekly",
+		"/etc/cron.monthly",
+		"/var/run/docker.sock",
+		"/run/docker.sock",
+	}
+}
+
+// AugmentBwrapRuntimeFlagsForUntrustedAgent appends capability drops, WAN=DENY network
+// unsharing, /proc hardening, immutable PATH, and ambient secret unsets WITHOUT emitting
+// path masks (for callers like LinuxEngine that merge & sort all path masks in a single pass).
+func AugmentBwrapRuntimeFlagsForUntrustedAgent(args []string, unreadableMask string, cfg UntrustedAgentConfig) []string {
 	args = append(args, "--cap-drop", "ALL")
 
 	// Enforce default WAN=DENY via network namespace detachment when no egress/proxy configured
@@ -636,23 +676,7 @@ func AugmentBwrapArgsForUntrustedAgent(args []string, userHome string, unreadabl
 		args = append(args,
 			"--tmpfs", "/proc/sys",
 			"--ro-bind-try", unreadableMask, "/proc/kcore",
-			"--ro-bind-try", unreadableMask, "/etc/crontab",
-			"--ro-bind-try", unreadableMask, "/etc/cron.d",
-			"--ro-bind-try", unreadableMask, "/etc/cron.daily",
-			"--ro-bind-try", unreadableMask, "/etc/cron.hourly",
-			"--ro-bind-try", unreadableMask, "/etc/cron.weekly",
-			"--ro-bind-try", unreadableMask, "/etc/cron.monthly",
-			"--ro-bind-try", unreadableMask, "/var/run/docker.sock",
 		)
-
-		if userHome != "" {
-			for _, deny := range UntrustedAgentDefaultDenyPaths {
-				if strings.HasPrefix(deny, "~/") {
-					target := path.Join(filepath.ToSlash(userHome), deny[2:])
-					args = append(args, "--ro-bind-try", unreadableMask, target)
-				}
-			}
-		}
 	}
 
 	// Enforce immutable PATH inside bubblewrap container
@@ -678,5 +702,26 @@ func AugmentBwrapArgsForUntrustedAgent(args []string, userHome string, unreadabl
 		args = append(args, "--unsetenv", key)
 	}
 
+	return args
+}
+
+// AugmentBwrapArgsForUntrustedAgent appends Bubblewrap isolation flags for the
+// untrusted-agent profile: drops all Linux capabilities, enforces network namespace
+// detachment (WAN=DENY) when no egress/proxy is configured, masks host credentials,
+// shell persistence files, LaunchAgents, and /etc/cron*, pins immutable PATH, and
+// unsets ambient secret variables.
+func AugmentBwrapArgsForUntrustedAgent(args []string, userHome string, unreadableMask string, cfg UntrustedAgentConfig) []string {
+	return AugmentBwrapArgsForUntrustedAgentWithMasks(args, userHome, unreadableMask, "", cfg)
+}
+
+// AugmentBwrapArgsForUntrustedAgentWithMasks appends Bubblewrap isolation flags using
+// distinct file and directory masks so directory targets never trigger ENOTDIR on mount.
+func AugmentBwrapArgsForUntrustedAgentWithMasks(args []string, userHome string, unreadableMask, unreadableDirMask string, cfg UntrustedAgentConfig) []string {
+	args = AugmentBwrapRuntimeFlagsForUntrustedAgent(args, unreadableMask, cfg)
+	if unreadableMask != "" {
+		targets := UntrustedAgentSystemDenyTargets()
+		targets = append(targets, ExpandHomeDenyTargets(userHome, UntrustedAgentDefaultDenyPaths)...)
+		args = AppendBwrapDenyMasks(args, targets, unreadableMask, unreadableDirMask)
+	}
 	return args
 }

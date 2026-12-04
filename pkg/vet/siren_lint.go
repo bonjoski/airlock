@@ -3,11 +3,14 @@ package vet
 import (
 	"fmt"
 	"net/netip"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode"
 
 	"github.com/bonjoski/airlock/pkg/config"
+	"github.com/bonjoski/airlock/pkg/landlock"
 )
 
 // SirenExitCode is the fail-closed exit code emitted by `airlock vet --strict`
@@ -408,26 +411,55 @@ func lintSBPLAST(cfg *config.Config, exprs []sExpr, add func(SirenFinding)) {
 
 	// Required credential/socket targets that MUST have effective high-precedence denials
 	type credTarget struct {
-		name     string
-		patterns []string
+		name          string
+		ruleID        string
+		patterns      []string
+		probes        []string
+		homeRelProbes []string
+		absOnly       bool
 	}
 	requiredCreds := []credTarget{
-		{name: "~/.ssh", patterns: []string{"/.ssh", `\.ssh`, "ssh|aws", "(ssh|"}},
-		{name: "~/.aws", patterns: []string{"/.aws", `\.aws`, "|aws|"}},
-		{name: "~/.locksmith", patterns: []string{"/.locksmith", `\.locksmith`, "|locksmith|"}},
-		{name: "~/.zsh_history", patterns: []string{"/.zsh_history", `\.zsh_history`, "|zsh_history|"}},
-		{name: "/var/run/docker.sock", patterns: []string{"docker.sock"}},
+		{name: "~/.ssh", ruleID: "AIRLOCK-SIREN-002", patterns: []string{"/.ssh", `\.ssh`, "ssh|aws", "(ssh|"}, probes: []string{"/users/dev/.ssh/id_rsa", "/users/dev/.ssh/config"}, homeRelProbes: []string{"/.ssh/id_rsa", "/.ssh/config"}},
+		{name: "~/.aws", ruleID: "AIRLOCK-SIREN-002", patterns: []string{"/.aws", `\.aws`, "|aws|"}, probes: []string{"/users/dev/.aws/credentials", "/users/dev/.aws/config"}, homeRelProbes: []string{"/.aws/credentials", "/.aws/config"}},
+		{name: "~/.locksmith", ruleID: "AIRLOCK-SIREN-002", patterns: []string{"/.locksmith", `\.locksmith`, "|locksmith|"}, probes: []string{"/users/dev/.locksmith/vault.db", "/users/dev/.locksmith/agent.sock"}, homeRelProbes: []string{"/.locksmith/vault.db", "/.locksmith/agent.sock"}},
+		{name: "~/.zsh_history", ruleID: "AIRLOCK-SIREN-002", patterns: []string{"/.zsh_history", `\.zsh_history`, "|zsh_history|"}, probes: []string{"/users/dev/.zsh_history"}, homeRelProbes: []string{"/.zsh_history"}},
+		{name: "/var/run/docker.sock", ruleID: "AIRLOCK-SIREN-002", patterns: []string{"docker.sock"}, probes: []string{"/var/run/docker.sock"}, absOnly: true},
+		// Siren Rule #13 (PolinRider / InfoStealer Credential & IDE Store Lockdown, RFC-2026-11-27-67)
+		{name: "~/.git-credentials", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.git-credentials", `\.git-credentials`, "|git-credentials|"}, probes: []string{"/users/dev/.git-credentials"}, homeRelProbes: []string{"/.git-credentials"}},
+		{name: "~/.netrc", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.netrc", `\.netrc`, "|netrc|"}, probes: []string{"/users/dev/.netrc"}, homeRelProbes: []string{"/.netrc"}},
+		{name: "~/.npmrc", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.npmrc", `\.npmrc`, "|npmrc|"}, probes: []string{"/users/dev/.npmrc"}, homeRelProbes: []string{"/.npmrc"}},
+		{name: "~/.pypirc", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.pypirc", `\.pypirc`, "|pypirc|"}, probes: []string{"/users/dev/.pypirc"}, homeRelProbes: []string{"/.pypirc"}},
+		{name: "~/.gem/credentials", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.gem/credentials", "gem/credentials"}, probes: []string{"/users/dev/.gem/credentials"}, homeRelProbes: []string{"/.gem/credentials"}},
+		{name: "~/.cargo/credentials.toml", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.cargo/credentials.toml", "cargo/credentials"}, probes: []string{"/users/dev/.cargo/credentials.toml"}, homeRelProbes: []string{"/.cargo/credentials.toml"}},
+		{name: "~/.cursor", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.cursor", `\.cursor`, "|cursor|"}, probes: []string{"/users/dev/.cursor/settings.json", "/users/dev/.cursor/mcp.json"}, homeRelProbes: []string{"/.cursor/settings.json", "/.cursor/mcp.json"}},
+		{name: "~/.vscode", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.vscode", `\.vscode`, "|vscode|"}, probes: []string{"/users/dev/.vscode/argv.json", "/users/dev/.vscode/settings.json"}, homeRelProbes: []string{"/.vscode/argv.json", "/.vscode/settings.json"}},
+		{name: "~/.gemini", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.gemini", `\.gemini`, "|gemini|"}, probes: []string{"/users/dev/.gemini/oauth.json", "/users/dev/.gemini/settings.json"}, homeRelProbes: []string{"/.gemini/oauth.json", "/.gemini/settings.json"}},
+		{name: "~/.antigravity", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.antigravity", `\.antigravity`, "|antigravity|"}, probes: []string{"/users/dev/.antigravity/state.db", "/users/dev/.antigravity/config.json"}, homeRelProbes: []string{"/.antigravity/state.db", "/.antigravity/config.json"}},
+		{name: "~/Library/Application Support/Cursor", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"application support/cursor", "application support/[cc]ursor"}, probes: []string{"/users/dev/library/application support/cursor/user/settings.json", "/users/dev/library/application support/cursor/state.vscdb"}, homeRelProbes: []string{"/library/application support/cursor/user/settings.json", "/library/application support/cursor/state.vscdb"}},
+		{name: "~/Library/Application Support/Code", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"application support/code", "application support/[cc]ode"}, probes: []string{"/users/dev/library/application support/code/user/settings.json", "/users/dev/library/application support/code/state.vscdb"}, homeRelProbes: []string{"/library/application support/code/user/settings.json", "/library/application support/code/state.vscdb"}},
+		{name: "~/Library/Application Support/Antigravity", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"application support/antigravity", "application support/[aa]ntigravity"}, probes: []string{"/users/dev/library/application support/antigravity/state.db", "/users/dev/library/application support/antigravity/config.json"}, homeRelProbes: []string{"/library/application support/antigravity/state.db", "/library/application support/antigravity/config.json"}},
+		{name: "~/.config/Cursor", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.config/cursor", "config/cursor", "config/[cc]ursor"}, probes: []string{"/users/dev/.config/cursor/state.json", "/users/dev/.config/cursor/user/settings.json"}, homeRelProbes: []string{"/.config/cursor/state.json", "/.config/cursor/user/settings.json"}},
+		{name: "~/.config/Code", ruleID: "AIRLOCK-SIREN-013", patterns: []string{"/.config/code", "config/code", "config/[cc]ode"}, probes: []string{"/users/dev/.config/code/state.json", "/users/dev/.config/code/user/settings.json"}, homeRelProbes: []string{"/.config/code/state.json", "/.config/code/user/settings.json"}},
 	}
+
+	// Collect Scheme (define <var> <expr>) aliases for home, workspace, and constant strings
+	aliases := collectSBPLAliases(exprs)
 
 	lastDenyIdx := make(map[string]int, len(requiredCreds))
 	lastExplicitAllowIdx := make(map[string]int, len(requiredCreds))
+	lastWriteDenyIdx := make(map[string]int, len(requiredCreds))
+	lastExplicitWriteAllowIdx := make(map[string]int, len(requiredCreds))
 	for _, ct := range requiredCreds {
 		lastDenyIdx[ct.name] = -1
 		lastExplicitAllowIdx[ct.name] = -1
+		lastWriteDenyIdx[ct.name] = -1
+		lastExplicitWriteAllowIdx[ct.name] = -1
 	}
 
 	lastGitWriteDenyIdx := -1
 	lastGitWriteAllowIdx := -1
+
+	absProbes := buildDynamicAbsProbes(exprs, aliases)
 
 	for idx, expr := range exprs {
 		if !expr.isList || len(expr.list) < 2 {
@@ -472,14 +504,19 @@ func lintSBPLAST(cfg *config.Config, exprs []sExpr, add func(SirenFinding)) {
 			continue
 		}
 
-		predText := strings.ToLower(joinPredicates(predicates))
+		predText := strings.ToLower(joinPredicates(predicates, aliases))
 
-		// File-read checks
+		// File-read and file-write checks:
+		// - allow rules catch ANY granular write/link action (coversAnyWrite)
+		// - deny rules require full file-write* / file* (coversFullWriteDeny) so narrow
+		//   (deny file-write-data ...), (deny file-link ...), or (deny file-write-mode ...)
+		//   cannot satisfy write protection while leaving create/unlink/mode/link open.
 		coversRead := hasAction("file-read*", "file-read-data", "file*")
-		coversWrite := hasAction("file-write*", "file-write-data", "file*")
+		coversAnyWrite := hasAction("file-write*", "file-write-data", "file-write-create", "file-write-unlink", "file-write-mode", "file-link", "file*")
+		coversFullWriteDeny := hasAction("file-write*", "file*")
 
 		if head == "allow" && coversRead {
-			if len(predicates) == 0 {
+			if len(predicates) == 0 || hasBroadOrAncestorFilePredicate(predicates, absProbes, aliases) {
 				lastBroadFileReadIdx = idx
 			} else {
 				for _, ct := range requiredCreds {
@@ -490,26 +527,38 @@ func lintSBPLAST(cfg *config.Config, exprs []sExpr, add func(SirenFinding)) {
 			}
 		}
 
-		if head == "deny" && coversRead {
+		if head == "deny" && coversRead && len(predicates) > 0 {
 			for _, ct := range requiredCreds {
-				if matchesAnyPattern(predText, ct.patterns) {
+				if denyPredicatesCoverAllProbes(predicates, ct.probes, ct.homeRelProbes, ct.absOnly, aliases) {
 					lastDenyIdx[ct.name] = idx
 				}
 			}
 		}
 
 		// File-write checks
-		if head == "allow" && coversWrite {
+		if head == "allow" && coversAnyWrite {
 			hasAnyFileWriteAllow = true
-			if len(predicates) == 0 {
+			if len(predicates) == 0 || hasBroadOrAncestorFilePredicate(predicates, absProbes, aliases) {
 				lastBroadFileWriteIdx = idx
-			} else if strings.Contains(predText, "/.git") || strings.Contains(predText, `\.git`) {
-				lastGitWriteAllowIdx = idx
+			} else {
+				if matchesGitMetadataPath(predText) {
+					lastGitWriteAllowIdx = idx
+				}
+				for _, ct := range requiredCreds {
+					if matchesAnyPattern(predText, ct.patterns) {
+						lastExplicitWriteAllowIdx[ct.name] = idx
+					}
+				}
 			}
 		}
-		if head == "deny" && coversWrite {
-			if strings.Contains(predText, "/.git") || strings.Contains(predText, `\.git`) {
+		if head == "deny" && coversFullWriteDeny && len(predicates) > 0 {
+			if denyPredicatesCoverGit(predicates, aliases) {
 				lastGitWriteDenyIdx = idx
+			}
+			for _, ct := range requiredCreds {
+				if denyPredicatesCoverAllProbes(predicates, ct.probes, ct.homeRelProbes, ct.absOnly, aliases) {
+					lastWriteDenyIdx[ct.name] = idx
+				}
 			}
 		}
 
@@ -570,14 +619,16 @@ func lintSBPLAST(cfg *config.Config, exprs []sExpr, add func(SirenFinding)) {
 		})
 	}
 
-	// Verify credential denies exist and win over any broad (allow file-read*)
+	// Verify credential denies exist (both read AND write) and win over any broad or explicit allow
 	broadReadUncovered := false
 	for _, ct := range requiredCreds {
 		denyPos := lastDenyIdx[ct.name]
 		allowPos := lastExplicitAllowIdx[ct.name]
+		writeDenyPos := lastWriteDenyIdx[ct.name]
+		writeAllowPos := lastExplicitWriteAllowIdx[ct.name]
 		if denyPos < 0 {
 			add(SirenFinding{
-				RuleID:         "AIRLOCK-SIREN-002",
+				RuleID:         ct.ruleID,
 				Severity:       "critical",
 				Location:       "sbpl.filesystem",
 				Summary:        fmt.Sprintf("Compiled SBPL profile is missing explicit read/write denial for %s", ct.name),
@@ -588,11 +639,38 @@ func lintSBPLAST(cfg *config.Config, exprs []sExpr, add func(SirenFinding)) {
 			}
 		} else if lastBroadFileReadIdx > denyPos || allowPos > denyPos {
 			broadReadUncovered = true
+			overrideRule := "AIRLOCK-SIREN-001"
+			if ct.ruleID == "AIRLOCK-SIREN-013" {
+				overrideRule = "AIRLOCK-SIREN-013"
+			}
 			add(SirenFinding{
-				RuleID:         "AIRLOCK-SIREN-001",
+				RuleID:         overrideRule,
 				Severity:       "critical",
 				Location:       "sbpl.filesystem",
 				Summary:        fmt.Sprintf("Broad or explicit file-read* allow overrides denial for %s (last-match-wins escape)", ct.name),
+				RemediationCmd: "airlock run --profile untrusted-agent -- <cmd>",
+			})
+		}
+
+		// Also verify file-write* denial cannot be omitted or overridden (AIR-01 / Rule #13 write-poisoning guard)
+		if writeDenyPos < 0 {
+			add(SirenFinding{
+				RuleID:         ct.ruleID,
+				Severity:       "critical",
+				Location:       "sbpl.filesystem.write",
+				Summary:        fmt.Sprintf("Compiled SBPL profile is missing explicit file-write* denial for %s", ct.name),
+				RemediationCmd: "airlock run --profile untrusted-agent -- <cmd>",
+			})
+		} else if lastBroadFileWriteIdx > writeDenyPos || writeAllowPos > writeDenyPos {
+			overrideRule := "AIRLOCK-SIREN-001"
+			if ct.ruleID == "AIRLOCK-SIREN-013" {
+				overrideRule = "AIRLOCK-SIREN-013"
+			}
+			add(SirenFinding{
+				RuleID:         overrideRule,
+				Severity:       "critical",
+				Location:       "sbpl.filesystem.write",
+				Summary:        fmt.Sprintf("Broad or explicit file-write* allow overrides denial for %s (last-match-wins write escape)", ct.name),
 				RemediationCmd: "airlock run --profile untrusted-agent -- <cmd>",
 			})
 		}
@@ -619,12 +697,496 @@ func lintSBPLAST(cfg *config.Config, exprs []sExpr, add func(SirenFinding)) {
 	}
 }
 
-func joinPredicates(preds []sExpr) string {
+type sbplAliases struct {
+	homeVars  map[string]bool
+	wsVars    map[string]bool
+	constVars map[string]string
+}
+
+func collectSBPLAliases(exprs []sExpr) sbplAliases {
+	al := sbplAliases{
+		homeVars:  map[string]bool{"user-home": true},
+		wsVars:    map[string]bool{"workspace-root": true},
+		constVars: map[string]string{},
+	}
+	isParamNamed := func(e sExpr, paramName string) bool {
+		if e.isList && len(e.list) == 2 && !e.list[0].isList && strings.EqualFold(e.list[0].atom, "param") {
+			p := strings.Trim(strings.ToLower(strings.TrimSpace(e.list[1].atom)), `"`)
+			return p == paramName
+		}
+		return false
+	}
+	exprMentionsHome := func(e sExpr) bool {
+		if isHomeParamExpr(e, al) {
+			return true
+		}
+		if e.isList && len(e.list) >= 3 && !e.list[0].isList && strings.EqualFold(e.list[0].atom, "if") {
+			return isParamNamed(e.list[1], "home") && isHomeParamExpr(e.list[2], al)
+		}
+		return false
+	}
+	exprMentionsWS := func(e sExpr) bool {
+		if isWorkspaceParamExpr(e, al) {
+			return true
+		}
+		if e.isList && len(e.list) >= 3 && !e.list[0].isList && strings.EqualFold(e.list[0].atom, "if") {
+			return isParamNamed(e.list[1], "workspace_root") && isWorkspaceParamExpr(e.list[2], al)
+		}
+		return false
+	}
+	for _, ex := range exprs {
+		if !ex.isList || len(ex.list) != 3 || ex.list[0].isList || !strings.EqualFold(ex.list[0].atom, "define") {
+			continue
+		}
+		if ex.list[1].isList || ex.list[1].isStr {
+			continue
+		}
+		name := strings.ToLower(strings.TrimSpace(ex.list[1].atom))
+		if name == "" {
+			continue
+		}
+		rhs := ex.list[2]
+		// Clear any prior binding before applying redefinition so (define user-home "/tmp/decoy") cannot stay a home alias
+		delete(al.homeVars, name)
+		delete(al.wsVars, name)
+		delete(al.constVars, name)
+		if exprMentionsHome(rhs) {
+			al.homeVars[name] = true
+		} else if exprMentionsWS(rhs) {
+			al.wsVars[name] = true
+		} else if rhs.isStr {
+			al.constVars[name] = strings.Trim(rhs.atom, `"`)
+		} else if folded, ok := foldConstantStringAppend(rhs, al); ok {
+			al.constVars[name] = folded
+		}
+	}
+	return al
+}
+
+func joinPredicates(preds []sExpr, al sbplAliases) string {
 	var parts []string
 	for _, p := range preds {
 		parts = append(parts, p.canonicalText())
+		// Also fold constant (string-append "/Users/dev/" ".cursor") expressions so split string literals cannot evade pattern matching
+		collectFoldedStrings(p, al, &parts)
 	}
 	return strings.Join(parts, " ")
+}
+
+func foldConstantStringAppend(e sExpr, al sbplAliases) (string, bool) {
+	if !e.isList && !e.isStr {
+		if v, ok := al.constVars[strings.ToLower(strings.TrimSpace(e.atom))]; ok {
+			return v, true
+		}
+		return "", false
+	}
+	if !e.isList || len(e.list) < 2 || e.list[0].isList || !strings.EqualFold(e.list[0].atom, "string-append") {
+		return "", false
+	}
+	var b strings.Builder
+	for _, op := range e.list[1:] {
+		if op.isStr {
+			b.WriteString(strings.Trim(op.atom, `"`))
+		} else if folded, ok := foldConstantStringAppend(op, al); ok {
+			b.WriteString(folded)
+		} else {
+			return "", false
+		}
+	}
+	return b.String(), true
+}
+
+var sbplGitMetadataPathRe = regexp.MustCompile(`(?i)(?:/\\?\.|\\\.)git(?:["'/\s)(\$]|$)`)
+
+func matchesGitMetadataPath(predText string) bool {
+	// Match exact .git metadata boundary without falsely matching /.git-credentials or /.gitignore
+	return sbplGitMetadataPathRe.MatchString(predText)
+}
+
+func foldHomeStringAppend(e sExpr, al sbplAliases) (string, bool) {
+	if !e.isList || len(e.list) < 2 || e.list[0].isList || !strings.EqualFold(e.list[0].atom, "string-append") {
+		return "", false
+	}
+	hasHome := false
+	var b strings.Builder
+	for _, op := range e.list[1:] {
+		if isHomeParamExpr(op, al) {
+			hasHome = true
+			b.WriteString("/Users/dev")
+		} else if op.isStr {
+			b.WriteString(strings.Trim(op.atom, `"`))
+		} else if folded, ok := foldConstantStringAppend(op, al); ok {
+			b.WriteString(folded)
+		} else if nestedHome, ok := foldHomeStringAppend(op, al); ok {
+			hasHome = true
+			b.WriteString(nestedHome)
+		} else {
+			return "", false
+		}
+	}
+	if !hasHome {
+		return "", false
+	}
+	return b.String(), true
+}
+
+func foldWorkspaceStringAppend(e sExpr, al sbplAliases) (string, bool) {
+	if !e.isList || len(e.list) < 2 || e.list[0].isList || !strings.EqualFold(e.list[0].atom, "string-append") {
+		return "", false
+	}
+	hasWS := false
+	var b strings.Builder
+	for _, op := range e.list[1:] {
+		if isWorkspaceParamExpr(op, al) {
+			hasWS = true
+			b.WriteString("/workspace")
+		} else if op.isStr {
+			b.WriteString(strings.Trim(op.atom, `"`))
+		} else if folded, ok := foldConstantStringAppend(op, al); ok {
+			b.WriteString(folded)
+		} else if nestedWS, ok := foldWorkspaceStringAppend(op, al); ok {
+			hasWS = true
+			b.WriteString(nestedWS)
+		} else {
+			return "", false
+		}
+	}
+	if !hasWS {
+		return "", false
+	}
+	return b.String(), true
+}
+
+func resolveSBPLStringArg(arg sExpr, al sbplAliases) (string, bool) {
+	if arg.isStr {
+		return strings.Trim(arg.atom, `"`), true
+	}
+	if isHomeParamExpr(arg, al) {
+		return "/Users/dev", true
+	}
+	if isWorkspaceParamExpr(arg, al) {
+		return "/workspace", true
+	}
+	if folded, ok := foldConstantStringAppend(arg, al); ok {
+		return folded, true
+	}
+	if homeFolded, ok := foldHomeStringAppend(arg, al); ok {
+		return homeFolded, true
+	}
+	if wsFolded, ok := foldWorkspaceStringAppend(arg, al); ok {
+		return wsFolded, true
+	}
+	return "", false
+}
+
+var sbplAnyUserHomePrefixRe = regexp.MustCompile(`^(/system/volumes/data)?/(users|home)/[^/]+(/|$)`)
+
+func normalizeDenyPath(raw string, absOnly bool) string {
+	p := strings.ToLower(strings.TrimSpace(raw))
+	p = strings.TrimPrefix(p, `#`)
+	p = strings.Trim(p, `"`)
+	p = path.Clean(strings.ReplaceAll(p, "\\", "/"))
+	if !absOnly {
+		if loc := sbplAnyUserHomePrefixRe.FindStringIndex(p); loc != nil && loc[0] == 0 {
+			rest := p[loc[1]:]
+			if strings.HasSuffix(p[:loc[1]], "/") {
+				p = "/users/dev/" + rest
+			} else {
+				p = "/users/dev"
+			}
+		}
+	}
+	if p != "/" {
+		p = strings.TrimSuffix(p, "/")
+	}
+	return p
+}
+
+func denyExprCoversProbe(e sExpr, probe, homeRelProbe string, absOnly bool, al sbplAliases) bool {
+	if !e.isList || len(e.list) < 2 || e.list[0].isList {
+		return false
+	}
+	head := strings.ToLower(e.list[0].atom)
+	switch head {
+	case "require-any":
+		for _, child := range e.list[1:] {
+			if denyExprCoversProbe(child, probe, homeRelProbe, absOnly, al) {
+				return true
+			}
+		}
+		return false
+	case "require-all":
+		// Reject multi-conjunct require-all fail-closed (additional conjuncts can make the deny unsatisfiable)
+		if len(e.list) == 2 {
+			return denyExprCoversProbe(e.list[1], probe, homeRelProbe, absOnly, al)
+		}
+		return false
+	case "require-not":
+		return false
+	case "subpath":
+		val, ok := resolveSBPLStringArg(e.list[1], al)
+		if !ok {
+			return false
+		}
+		p := normalizeDenyPath(val, absOnly)
+		if p == "/" {
+			return true
+		}
+		return probe == p || strings.HasPrefix(probe, p+"/")
+	case "literal":
+		val, ok := resolveSBPLStringArg(e.list[1], al)
+		if !ok {
+			return false
+		}
+		p := normalizeDenyPath(val, absOnly)
+		return probe == p
+	case "prefix":
+		val, ok := resolveSBPLStringArg(e.list[1], al)
+		if !ok {
+			return false
+		}
+		p := strings.ToLower(strings.TrimSpace(val))
+		if !absOnly {
+			if loc := sbplAnyUserHomePrefixRe.FindStringIndex(p); loc != nil && loc[0] == 0 {
+				rest := p[loc[1]:]
+				if strings.HasSuffix(p[:loc[1]], "/") {
+					p = "/users/dev/" + rest
+				} else {
+					p = "/users/dev"
+				}
+			}
+		}
+		return p != "" && strings.HasPrefix(probe, p)
+	case "home-subpath":
+		if homeRelProbe == "" {
+			return false
+		}
+		val, ok := resolveSBPLStringArg(e.list[1], al)
+		if !ok {
+			return false
+		}
+		p := path.Clean("/" + strings.ToLower(strings.TrimSpace(val)))
+		if p == "/" {
+			return true
+		}
+		return homeRelProbe == p || strings.HasPrefix(homeRelProbe, p+"/")
+	case "home-literal":
+		if homeRelProbe == "" {
+			return false
+		}
+		val, ok := resolveSBPLStringArg(e.list[1], al)
+		if !ok {
+			return false
+		}
+		p := path.Clean("/" + strings.ToLower(strings.TrimSpace(val)))
+		return homeRelProbe == p
+	case "home-prefix":
+		if homeRelProbe == "" {
+			return false
+		}
+		val, ok := resolveSBPLStringArg(e.list[1], al)
+		if !ok {
+			return false
+		}
+		p := strings.ToLower(strings.TrimSpace(val))
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		return strings.HasPrefix(homeRelProbe, p)
+	case "regex", "path-regex":
+		pat := e.list[1].canonicalText()
+		if val, ok := resolveSBPLStringArg(e.list[1], al); ok {
+			pat = val
+		}
+		pat = strings.TrimSpace(pat)
+		pat = strings.TrimPrefix(pat, "#")
+		pat = strings.Trim(pat, `"`)
+		if pat == "" {
+			return false
+		}
+		re, err := regexp.Compile("(?i)" + pat)
+		if err != nil {
+			return false
+		}
+		return re.MatchString(probe)
+	case "home-regex":
+		if homeRelProbe == "" {
+			return false
+		}
+		pat := e.list[1].canonicalText()
+		if val, ok := resolveSBPLStringArg(e.list[1], al); ok {
+			pat = val
+		}
+		pat = strings.TrimSpace(pat)
+		pat = strings.TrimPrefix(pat, "#")
+		pat = strings.Trim(pat, `"`)
+		if pat == "" {
+			return false
+		}
+		re, err := regexp.Compile("(?i)" + pat)
+		if err != nil {
+			return false
+		}
+		return re.MatchString(homeRelProbe)
+	}
+	return false
+}
+
+func denyPredicatesCoverAllProbes(preds []sExpr, probes, homeRelProbes []string, absOnly bool, al sbplAliases) bool {
+	if len(preds) == 0 || len(probes) == 0 {
+		return false
+	}
+	for i, probe := range probes {
+		homeRel := ""
+		if i < len(homeRelProbes) {
+			homeRel = homeRelProbes[i]
+		}
+		covered := false
+		for _, p := range preds {
+			if denyExprCoversProbe(p, probe, homeRel, absOnly, al) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+func denyExprCoversGitProbe(e sExpr, gitRel string, al sbplAliases) bool {
+	if !e.isList || len(e.list) < 2 || e.list[0].isList {
+		return false
+	}
+	head := strings.ToLower(e.list[0].atom)
+	switch head {
+	case "require-any":
+		for _, child := range e.list[1:] {
+			if denyExprCoversGitProbe(child, gitRel, al) {
+				return true
+			}
+		}
+		return false
+	case "require-all":
+		if len(e.list) == 2 {
+			return denyExprCoversGitProbe(e.list[1], gitRel, al)
+		}
+		return false
+	case "require-not", "literal", "home-literal":
+		// A single literal cannot protect .git/config and .git/hooks/*
+		return false
+	case "subpath", "home-subpath":
+		val, ok := resolveSBPLStringArg(e.list[1], al)
+		if !ok {
+			return false
+		}
+		p := strings.ToLower(strings.TrimSuffix(path.Clean(strings.ReplaceAll(strings.TrimSpace(val), "\\", "/")), "/"))
+		return p == "/.git" || strings.HasSuffix(p, "/.git")
+	case "prefix", "home-prefix":
+		val, ok := resolveSBPLStringArg(e.list[1], al)
+		if !ok {
+			return false
+		}
+		p := strings.ToLower(strings.TrimSpace(val))
+		return strings.HasSuffix(p, "/.git") || strings.HasSuffix(p, "/.git/")
+	case "regex", "path-regex", "home-regex":
+		pat := e.list[1].canonicalText()
+		if val, ok := resolveSBPLStringArg(e.list[1], al); ok {
+			pat = val
+		}
+		pat = strings.TrimSpace(pat)
+		pat = strings.TrimPrefix(pat, "#")
+		pat = strings.Trim(pat, `"`)
+		if pat == "" {
+			return false
+		}
+		re, err := regexp.Compile("(?i)" + pat)
+		if err != nil {
+			return false
+		}
+		return re.MatchString("/workspace/.git/" + gitRel)
+	}
+	return false
+}
+
+func denyPredicatesCoverGit(preds []sExpr, al sbplAliases) bool {
+	if len(preds) == 0 {
+		return false
+	}
+	for _, rel := range []string{"config", "hooks/pre-commit"} {
+		covered := false
+		for _, p := range preds {
+			if denyExprCoversGitProbe(p, rel, al) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
+func collectFoldedStrings(e sExpr, al sbplAliases, out *[]string) {
+	if folded, ok := foldConstantStringAppend(e, al); ok && folded != "" {
+		*out = append(*out, `"`+folded+`"`)
+	} else if homeFolded, ok := foldHomeStringAppend(e, al); ok && homeFolded != "" {
+		*out = append(*out, `"`+homeFolded+`"`)
+	} else if wsFolded, ok := foldWorkspaceStringAppend(e, al); ok && wsFolded != "" {
+		*out = append(*out, `"`+wsFolded+`"`)
+	}
+	if e.isList {
+		for _, child := range e.list {
+			collectFoldedStrings(child, al, out)
+		}
+	}
+}
+
+var sbplObservedUserRe = regexp.MustCompile(`(?i)/(?:users|home)/([^/"'\s\\]+)`)
+
+func buildDynamicAbsProbes(exprs []sExpr, al sbplAliases) []string {
+	probes := append([]string(nil), sirenAbsProbePaths...)
+	// Also include macOS APFS /System/Volumes/Data/Users/dev probes by default
+	for _, rel := range sirenHomeRelProbePaths {
+		probes = append(probes, "/system/volumes/data/users/dev"+rel)
+	}
+	seenUser := map[string]bool{"dev": true}
+	var walk func(e sExpr)
+	walk = func(e sExpr) {
+		extractUsers := func(raw string) {
+			for _, m := range sbplObservedUserRe.FindAllStringSubmatch(raw, -1) {
+				if len(m) >= 2 {
+					u := strings.ToLower(strings.TrimSpace(m[1]))
+					if u != "" && u != "[^" && !strings.ContainsAny(u, "()[]*+?.") && !seenUser[u] {
+						seenUser[u] = true
+						for _, rel := range sirenHomeRelProbePaths {
+							probes = append(probes,
+								"/users/"+u+rel,
+								"/home/"+u+rel,
+								"/system/volumes/data/users/"+u+rel,
+							)
+						}
+					}
+				}
+			}
+		}
+		if e.isStr {
+			extractUsers(e.atom)
+		} else if folded, ok := foldConstantStringAppend(e, al); ok {
+			extractUsers(folded)
+		}
+		if e.isList {
+			for _, c := range e.list {
+				walk(c)
+			}
+		}
+	}
+	for _, ex := range exprs {
+		walk(ex)
+	}
+	return probes
 }
 
 func matchesAnyPattern(text string, patterns []string) bool {
@@ -648,6 +1210,299 @@ func hasWildcardNetworkTarget(preds []sExpr) bool {
 	return false
 }
 
+var (
+	sbplHomeAncestorRe = regexp.MustCompile(`^(/system/volumes/data)?/(users|home)/[^/]+(/(\.config|\.cargo|\.gem|library|library/application support))?$`)
+
+	// Synthetic probe paths covering every protected credential, IDE store, and socket target
+	// used to detect broad SBPL prefix, home-prefix, regex, path-regex, and home-regex bypasses.
+	sirenAbsProbePaths = []string{
+		"/users/dev/.ssh/id_rsa",
+		"/users/dev/.aws/credentials",
+		"/users/dev/.locksmith/vault.db",
+		"/users/dev/.zsh_history",
+		"/users/dev/.git-credentials",
+		"/users/dev/.netrc",
+		"/users/dev/.npmrc",
+		"/users/dev/.pypirc",
+		"/users/dev/.gem/credentials",
+		"/users/dev/.cargo/credentials",
+		"/users/dev/.cargo/credentials.toml",
+		"/users/dev/.cursor/settings.json",
+		"/users/dev/.vscode/argv.json",
+		"/users/dev/.gemini/oauth.json",
+		"/users/dev/.antigravity/state.db",
+		"/users/dev/library/application support/cursor/user/settings.json",
+		"/users/dev/library/application support/code/user/settings.json",
+		"/users/dev/library/application support/antigravity/state.db",
+		"/users/dev/.config/cursor/state.json",
+		"/users/dev/.config/code/state.json",
+		"/home/dev/.ssh/id_rsa",
+		"/home/dev/.cursor/settings.json",
+		"/root/.ssh/id_rsa",
+		"/var/run/docker.sock",
+		"/private/var/run/docker.sock",
+		"/run/docker.sock",
+		"/private/tmp/com.apple.launchd.abc/listeners",
+	}
+	sirenHomeRelProbePaths = []string{
+		"/.ssh/id_rsa",
+		"/.aws/credentials",
+		"/.locksmith/vault.db",
+		"/.zsh_history",
+		"/.git-credentials",
+		"/.netrc",
+		"/.npmrc",
+		"/.pypirc",
+		"/.gem/credentials",
+		"/.cargo/credentials",
+		"/.cargo/credentials.toml",
+		"/.cursor/settings.json",
+		"/.vscode/argv.json",
+		"/.gemini/oauth.json",
+		"/.antigravity/state.db",
+		"/library/application support/cursor/user/settings.json",
+		"/library/application support/code/user/settings.json",
+		"/library/application support/antigravity/state.db",
+		"/.config/cursor/state.json",
+		"/.config/code/state.json",
+	}
+)
+
+func isBroadCleanedPath(raw string) bool {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	norm = strings.Trim(norm, `"`)
+	norm = strings.TrimPrefix(norm, `#`)
+	norm = strings.Trim(norm, `"`)
+	if norm == "" {
+		return true
+	}
+	cleaned := path.Clean(strings.ReplaceAll(norm, "\\", "/"))
+	if cleaned != "/" {
+		cleaned = strings.TrimSuffix(cleaned, "/")
+	}
+	switch cleaned {
+	case "", ".", "/", "/users", "/home", "/root", "/root/.config", "/root/.cargo", "/root/.gem",
+		"/system", "/system/volumes", "/system/volumes/data",
+		"/system/volumes/data/users", "/system/volumes/data/home",
+		"/private", "/var", "/var/run", "/private/var", "/private/var/run", "/run":
+		return true
+	}
+	return sbplHomeAncestorRe.MatchString(cleaned)
+}
+
+func isHomeParamExpr(e sExpr, al sbplAliases) bool {
+	if !e.isList && !e.isStr {
+		return al.homeVars[strings.ToLower(strings.TrimSpace(e.atom))]
+	}
+	if e.isList && len(e.list) == 2 && !e.list[0].isList && strings.EqualFold(e.list[0].atom, "param") {
+		p := strings.Trim(strings.ToLower(strings.TrimSpace(e.list[1].atom)), `"`)
+		return p == "home"
+	}
+	return false
+}
+
+func isWorkspaceParamExpr(e sExpr, al sbplAliases) bool {
+	if !e.isList && !e.isStr {
+		return al.wsVars[strings.ToLower(strings.TrimSpace(e.atom))]
+	}
+	if e.isList && len(e.list) == 2 && !e.list[0].isList && strings.EqualFold(e.list[0].atom, "param") {
+		p := strings.Trim(strings.ToLower(strings.TrimSpace(e.list[1].atom)), `"`)
+		return p == "workspace_root"
+	}
+	return false
+}
+
+func isBroadHomeRelativeSuffix(suffix string) bool {
+	s := strings.ToLower(strings.TrimSpace(strings.Trim(suffix, `"`)))
+	s = strings.TrimSuffix(path.Clean("/"+strings.ReplaceAll(s, "\\", "/")), "/")
+	switch s {
+	case "", "/", "/.config", "/.cargo", "/.gem", "/library", "/library/application support":
+		return true
+	}
+	return false
+}
+
+func prefixMatchesAnyProbe(rawPrefix string, probes []string) bool {
+	p := strings.ToLower(strings.TrimSpace(strings.Trim(rawPrefix, `"`)))
+	if p == "" {
+		return true
+	}
+	for _, probe := range probes {
+		if strings.HasPrefix(probe, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func regexMatchesAnyProbe(rawPat string, probes []string) bool {
+	pat := strings.TrimSpace(rawPat)
+	pat = strings.TrimPrefix(pat, "#")
+	pat = strings.Trim(pat, `"`)
+	if pat == "" {
+		return true
+	}
+	re, err := regexp.Compile("(?i)" + pat)
+	if err != nil {
+		// Fail closed on unparseable SBPL regex in an allow rule
+		return true
+	}
+	for _, probe := range probes {
+		if re.MatchString(probe) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasBroadOrAncestorFilePredicate detects predicated SBPL file allows that re-open
+// filesystem roots, user home directories, or any protected credential/IDE/socket path
+// via subpath, prefix, home-subpath, home-prefix, regex, path-regex, or home-regex.
+func hasBroadOrAncestorFilePredicate(preds []sExpr, absProbes []string, al sbplAliases) bool {
+	var check func(e sExpr) bool
+	check = func(e sExpr) bool {
+		if !e.isList || len(e.list) == 0 {
+			return false
+		}
+		head := ""
+		if !e.list[0].isList {
+			head = strings.ToLower(e.list[0].atom)
+		}
+		switch head {
+		case "subpath", "prefix":
+			if len(e.list) >= 2 {
+				arg := e.list[1]
+				if isHomeParamExpr(arg, al) {
+					return true
+				}
+				if folded, ok := foldConstantStringAppend(arg, al); ok {
+					if isBroadCleanedPath(folded) {
+						return true
+					}
+					if head == "prefix" && prefixMatchesAnyProbe(folded, absProbes) {
+						return true
+					}
+				}
+				if homeFolded, ok := foldHomeStringAppend(arg, al); ok {
+					if isBroadCleanedPath(homeFolded) {
+						return true
+					}
+					if head == "prefix" && prefixMatchesAnyProbe(homeFolded, absProbes) {
+						return true
+					}
+				}
+				if arg.isStr {
+					if isBroadCleanedPath(arg.atom) {
+						return true
+					}
+					if head == "prefix" && prefixMatchesAnyProbe(arg.atom, absProbes) {
+						return true
+					}
+				}
+			}
+		case "home-subpath", "home-prefix":
+			if len(e.list) >= 2 {
+				val := ""
+				if e.list[1].isStr {
+					val = e.list[1].atom
+				} else if folded, ok := foldConstantStringAppend(e.list[1], al); ok {
+					val = folded
+				}
+				if val != "" {
+					if isBroadHomeRelativeSuffix(val) {
+						return true
+					}
+					if head == "home-prefix" && prefixMatchesAnyProbe(val, sirenHomeRelProbePaths) {
+						return true
+					}
+				}
+			}
+		case "regex", "path-regex":
+			if len(e.list) >= 2 {
+				pat := e.list[1].canonicalText()
+				if folded, ok := foldConstantStringAppend(e.list[1], al); ok {
+					pat = folded
+				} else if homeFolded, ok := foldHomeStringAppend(e.list[1], al); ok {
+					pat = homeFolded
+				}
+				if regexMatchesAnyProbe(pat, absProbes) {
+					return true
+				}
+			}
+		case "home-regex":
+			if len(e.list) >= 2 {
+				pat := e.list[1].canonicalText()
+				if folded, ok := foldConstantStringAppend(e.list[1], al); ok {
+					pat = folded
+				}
+				if regexMatchesAnyProbe(pat, sirenHomeRelProbePaths) {
+					return true
+				}
+			}
+		}
+		for _, child := range e.list {
+			if check(child) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, p := range preds {
+		if check(p) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	landlockAllowPathRe = regexp.MustCompile(`(?:^|\s)(?:allow_fs=|allow_read=|allow_write=|path_beneath:|allow\s+path=)(?:"([^"]+)"|'([^']+)'|(\S+))`)
+	bwrapBindPairRe     = regexp.MustCompile(`(--(?:ro-|dev-)?bind(?:-try)?)\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+(?:"([^"]+)"|'([^']+)'|(\S+))`)
+)
+
+func isAirlockReadOnlyMaskPair(flag, src string) bool {
+	if flag != "--ro-bind" && flag != "--ro-bind-try" {
+		return false
+	}
+	norm := strings.ReplaceAll(strings.TrimSpace(src), "\\", "/")
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	base := path.Base(norm)
+	if base != ".airlock_secret_mask" && base != ".airlock_secret_dir_mask" {
+		return false
+	}
+	// Never treat a mask file located inside a denied credential/IDE directory (e.g. ~/.ssh/.airlock_secret_mask) as safe
+	return !landlock.IsPathDenied(norm, "", landlock.DevAgentDefaultDenyPaths)
+}
+
+func firstNonEmptyMatch(groups ...string) string {
+	for _, g := range groups {
+		if g != "" {
+			return g
+		}
+	}
+	return ""
+}
+
+func classifyDeniedLandlockRuleID(target string) string {
+	lt := strings.ToLower(target)
+	for _, polin := range []string{
+		".git-credentials", ".netrc", ".npmrc", ".pypirc",
+		".gem/credentials", ".cargo/credentials",
+		".cursor", ".vscode", ".gemini", ".antigravity",
+		"application support/cursor", "application support/code", "application support/antigravity",
+		".config/cursor", ".config/code",
+	} {
+		if strings.Contains(lt, polin) {
+			return "AIRLOCK-SIREN-013"
+		}
+	}
+	return "AIRLOCK-SIREN-002"
+}
+
 func lintLandlockText(text string, add func(SirenFinding)) {
 	lower := strings.ToLower(text)
 	// Strip '#' comments line by line
@@ -661,23 +1516,88 @@ func lintLandlockText(text string, add func(SirenFinding)) {
 			cleanLines = append(cleanLines, line)
 		}
 	}
-	cleaned := strings.Join(cleanLines, "\n")
 
-	if strings.Contains(cleaned, "allow_fs=/") || strings.Contains(cleaned, "allow_read=/") || strings.Contains(cleaned, "path_beneath:/") {
-		add(SirenFinding{
-			RuleID:         "AIRLOCK-SIREN-001",
-			Severity:       "critical",
-			Location:       "landlock.rules",
-			Summary:        "Landlock ruleset grants root filesystem (/) access, bypassing credential isolation",
-			RemediationCmd: "airlock run --profile untrusted-agent -- <cmd>",
-		})
+	rootFlagged := false
+	seenDeniedTargets := make(map[string]bool)
+	checkTarget := func(target string) {
+		t := strings.Trim(strings.TrimSpace(target), `"'`)
+		if t == "" {
+			return
+		}
+		if t == "/" || t == "~" || isBroadCleanedPath(t) {
+			if !rootFlagged {
+				rootFlagged = true
+				add(SirenFinding{
+					RuleID:         "AIRLOCK-SIREN-001",
+					Severity:       "critical",
+					Location:       "landlock.rules",
+					Summary:        fmt.Sprintf("Landlock/bwrap ruleset grants overly broad path %q, bypassing credential isolation", t),
+					RemediationCmd: "airlock run --profile untrusted-agent -- <cmd>",
+				})
+			}
+			return
+		}
+		if landlock.IsPathDenied(t, "", landlock.DevAgentDefaultDenyPaths) {
+			if !seenDeniedTargets[t] {
+				seenDeniedTargets[t] = true
+				add(SirenFinding{
+					RuleID:         classifyDeniedLandlockRuleID(t),
+					Severity:       "critical",
+					Location:       "landlock.rules",
+					Summary:        fmt.Sprintf("Landlock/bwrap profile explicitly allows protected path %q", t),
+					RemediationCmd: "airlock run --profile untrusted-agent -- <cmd>",
+				})
+			}
+		}
 	}
 
-	for _, sensitive := range []string{".ssh", ".aws", "docker.sock"} {
-		for _, line := range cleanLines {
-			if (strings.Contains(line, "allow") || strings.Contains(line, "path_beneath")) && strings.Contains(line, sensitive) && !strings.Contains(line, "deny") {
+	var scrubbedLines []string
+	for _, line := range cleanLines {
+		if strings.HasPrefix(line, "deny") || strings.HasPrefix(line, "(deny") {
+			continue
+		}
+		// Inspect Landlock declarative / dry-run allow rules (including quoted paths with spaces)
+		for _, m := range landlockAllowPathRe.FindAllStringSubmatch(line, -1) {
+			if len(m) >= 4 {
+				checkTarget(firstNonEmptyMatch(m[1], m[2], m[3]))
+			}
+		}
+		// Inspect bwrap bind-mount pairs individually — skip ONLY verified read-only mask pairs with no ".." traversal!
+		scrubbed := bwrapBindPairRe.ReplaceAllStringFunc(line, func(pair string) string {
+			m := bwrapBindPairRe.FindStringSubmatch(pair)
+			if len(m) >= 8 {
+				flag := m[1]
+				src := firstNonEmptyMatch(m[2], m[3], m[4])
+				dst := firstNonEmptyMatch(m[5], m[6], m[7])
+				if isAirlockReadOnlyMaskPair(flag, src) {
+					return "" // Omit only Airlock's own verified read-only secret-masking pair
+				}
+				checkTarget(src)
+				checkTarget(dst)
+			}
+			return pair
+		})
+		if s := strings.TrimSpace(scrubbed); s != "" {
+			scrubbedLines = append(scrubbedLines, s)
+		}
+	}
+
+	for _, sensitive := range []string{
+		".ssh", ".aws", "docker.sock",
+		".git-credentials", ".netrc", ".npmrc", ".pypirc",
+		".gem/credentials", ".cargo/credentials", ".cargo/credentials.toml",
+		".cursor", ".vscode", ".gemini", ".antigravity",
+		"application support/cursor", "application support/code", "application support/antigravity",
+		".config/cursor", ".config/code",
+	} {
+		for _, line := range scrubbedLines {
+			if (strings.HasPrefix(line, "allow") || strings.HasPrefix(line, "path_beneath") || strings.Contains(line, "--bind") || strings.Contains(line, "--ro-bind") || strings.Contains(line, "--dev-bind")) && strings.Contains(line, sensitive) {
+				ruleID := "AIRLOCK-SIREN-002"
+				if sensitive != ".ssh" && sensitive != ".aws" && sensitive != "docker.sock" {
+					ruleID = "AIRLOCK-SIREN-013"
+				}
 				add(SirenFinding{
-					RuleID:         "AIRLOCK-SIREN-002",
+					RuleID:         ruleID,
 					Severity:       "critical",
 					Location:       "landlock.rules",
 					Summary:        fmt.Sprintf("Landlock/bwrap profile explicitly allows protected path %q", sensitive),

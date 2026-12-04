@@ -316,8 +316,8 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		}
 	}
 
-	// 7. Assemble Parameterized Command Execution via sandbox-exec (-D WORKSPACE_ROOT=... -D SCRATCH_DIR=...) (AIR-01)
-	execArgs, err := seatbelt.SandboxExecArgs(m.opts.WorkspaceRoot, sc.Root(), profileStr, cmdArgs)
+	// 7. Assemble Parameterized Command Execution via sandbox-exec (-D HOME=... -D WORKSPACE_ROOT=... -D SCRATCH_DIR=...) (AIR-01 / RFC-2026-11-27-67)
+	execArgs, err := seatbelt.SandboxExecArgsWithHome(homeDir, m.opts.WorkspaceRoot, sc.Root(), profileStr, cmdArgs)
 	if err != nil {
 		return 1, fmt.Errorf("sandbox: invalid sandbox-exec parameters: %w", err)
 	}

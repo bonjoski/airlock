@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -250,11 +252,18 @@ var forbiddenPathPatterns = []string{
 	".zshrc",
 	".bashrc",
 	".bash_profile",
+	".profile",
 	".claude",
 	".codex",
+	".cursor",
+	".vscode",
+	".gemini",
+	".antigravity",
 	".config/gh",
 	".config/gcloud",
 	".config/opencode",
+	".config/Cursor",
+	".config/Code",
 	"Library/Keychains",
 	"Library/Cookies",
 	"Library/Safari",
@@ -262,8 +271,12 @@ var forbiddenPathPatterns = []string{
 	"BraveSoftware",
 	"Application Support/Arc",
 	"Application Support/Firefox",
+	"Application Support/Cursor",
+	"Application Support/Code",
+	"Application Support/Antigravity",
 	"docker.sock",
 	"/var/run/docker.sock",
+	"/run/docker.sock",
 	".git",
 }
 
@@ -320,6 +333,21 @@ func SanitizeAndEnforceGuardrails(cfg *Config) []ValidationIssue {
 	}
 	cfg.Env.Allow = sanitizedEnvAllow
 
+	// 4. Network allowed_unix_sockets guardrails (cannot allow docker.sock, credential dirs, or ancestors)
+	var sanitizedUnixSockets []string
+	for _, s := range cfg.Network.AllowedUnixSockets {
+		if isForbiddenPath(s) {
+			issues = append(issues, ValidationIssue{
+				Field:    "network.allowed_unix_sockets",
+				Severity: "WARNING",
+				Message:  fmt.Sprintf("Forbidden unix socket path %q stripped due to core security invariants (V-06).", s),
+			})
+		} else {
+			sanitizedUnixSockets = append(sanitizedUnixSockets, s)
+		}
+	}
+	cfg.Network.AllowedUnixSockets = sanitizedUnixSockets
+
 	return issues
 }
 
@@ -338,18 +366,56 @@ func IsForbiddenPath(p string) bool {
 	return isForbiddenPath(p)
 }
 
-func isForbiddenPath(p string) bool {
-	normalized := strings.ReplaceAll(p, "\\", "/")
-	normalized = strings.TrimPrefix(normalized, "~/")
-	normalized = strings.TrimPrefix(normalized, "$HOME/")
+var forbiddenHomeAncestorRe = regexp.MustCompile(`^(/system/volumes/data)?/(users|home)/[^/]+(/(\.config|\.cargo|\.gem|library|library/application support))?$`)
 
-	parts := strings.Split(normalized, "/")
+func isForbiddenPath(p string) bool {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return false
+	}
+	normalized := strings.ReplaceAll(trimmed, "\\", "/")
+	lowerRaw := strings.ToLower(normalized)
+	if lowerRaw == "~" || lowerRaw == "$home" {
+		return true
+	}
+	// Reject raw traversal components before cleaning
+	for _, seg := range strings.Split(lowerRaw, "/") {
+		if seg == ".." || seg == ".env" || strings.HasPrefix(seg, ".env.") {
+			return true
+		}
+	}
+	cleaned := path.Clean(lowerRaw)
+	if cleaned != "/" {
+		cleaned = strings.TrimSuffix(cleaned, "/")
+	}
+	// Reject filesystem roots, socket daemon dirs, home roots, and direct credential/IDE parent directories
+	switch cleaned {
+	case "/", "/users", "/home", "/root", "/root/.config", "/root/.cargo", "/root/.gem",
+		"/system", "/system/volumes", "/system/volumes/data",
+		"/system/volumes/data/users", "/system/volumes/data/home",
+		"/private", "/var", "/var/run", "/private/var", "/private/var/run", "/run",
+		"~/.config", "~/.cargo", "~/.gem", "~/library", "~/library/application support",
+		"$home/.config", "$home/.cargo", "$home/.gem", "$home/library", "$home/library/application support":
+		return true
+	}
+	if forbiddenHomeAncestorRe.MatchString(cleaned) {
+		return true
+	}
+
+	stripped := strings.TrimPrefix(cleaned, "~/")
+	stripped = strings.TrimPrefix(stripped, "$home/")
+	if stripped == ".config" || stripped == ".cargo" || stripped == ".gem" || stripped == "library" || stripped == "library/application support" {
+		return true
+	}
+
+	parts := strings.Split(stripped, "/")
 	for _, pattern := range forbiddenPathPatterns {
-		if strings.Contains(normalized, pattern) {
+		lowerPat := strings.ToLower(pattern)
+		if strings.Contains(stripped, lowerPat) {
 			return true
 		}
 		for _, part := range parts {
-			if part == pattern {
+			if part == lowerPat {
 				return true
 			}
 		}

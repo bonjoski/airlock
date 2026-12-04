@@ -12,6 +12,9 @@ import (
 	"regexp"
 	"strings"
 	"text/template"
+
+	"github.com/bonjoski/airlock/pkg/config"
+	"github.com/bonjoski/airlock/pkg/landlock"
 )
 
 //go:embed dev-agent.sb
@@ -94,6 +97,7 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
 
 (define workspace-root (if (param "WORKSPACE_ROOT") (param "WORKSPACE_ROOT") "{{.WorkspaceRoot}}"))
 (define scratch-dir (if (param "SCRATCH_DIR") (param "SCRATCH_DIR") "{{.ScratchDir}}"))
+(define user-home (if (param "HOME") (param "HOME") "{{.UserHome}}"))
 
 ;; 1. Core Process Lifecycle & System Discovery
 (allow process-fork)
@@ -169,6 +173,10 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
 {{range .ExtraAllowWrite}}
 (allow file-write* (subpath "{{.}}"))
 {{end}}
+{{range .AllowedUnixSockets}}
+;; Whitelisted Unix Domain Socket filesystem access (placed BEFORE Section 5b denies so denies always win)
+(allow file-read* file-write* (literal "{{.}}") (subpath "{{.}}"))
+{{end}}
 
 ;; 5b. High-Precedence Credential, Secret & Metadata Denials (AIR-01 / AIR-05 / RFC-2026-11-28-72)
 ;; Placed strictly AFTER all file-read* and file-write* allows so denials always win.
@@ -190,6 +198,12 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
   (subpath "{{.UserHome}}/.oci")
   (subpath "{{.UserHome}}/.claude")
   (subpath "{{.UserHome}}/.codex")
+  (subpath "{{.UserHome}}/.cursor")
+  (subpath "{{.UserHome}}/.vscode")
+  (subpath "{{.UserHome}}/.gemini")
+  (subpath "{{.UserHome}}/.antigravity")
+  (subpath "{{.UserHome}}/.config/Cursor")
+  (subpath "{{.UserHome}}/.config/Code")
   (subpath "{{.UserHome}}/Library/Keychains")
   (subpath "{{.UserHome}}/Library/Cookies")
   (subpath "{{.UserHome}}/Library/Safari")
@@ -197,6 +211,9 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
   (subpath "{{.UserHome}}/Library/Application Support/BraveSoftware")
   (subpath "{{.UserHome}}/Library/Application Support/Arc")
   (subpath "{{.UserHome}}/Library/Application Support/Firefox")
+  (subpath "{{.UserHome}}/Library/Application Support/Cursor")
+  (subpath "{{.UserHome}}/Library/Application Support/Code")
+  (subpath "{{.UserHome}}/Library/Application Support/Antigravity")
   (literal "{{.UserHome}}/.npmrc")
   (subpath "{{.UserHome}}/.npmrc")
   (literal "{{.UserHome}}/.pypirc")
@@ -246,6 +263,12 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
   (subpath "{{.UserHomeData}}/.oci")
   (subpath "{{.UserHomeData}}/.claude")
   (subpath "{{.UserHomeData}}/.codex")
+  (subpath "{{.UserHomeData}}/.cursor")
+  (subpath "{{.UserHomeData}}/.vscode")
+  (subpath "{{.UserHomeData}}/.gemini")
+  (subpath "{{.UserHomeData}}/.antigravity")
+  (subpath "{{.UserHomeData}}/.config/Cursor")
+  (subpath "{{.UserHomeData}}/.config/Code")
   (subpath "{{.UserHomeData}}/Library/Keychains")
   (subpath "{{.UserHomeData}}/Library/Cookies")
   (subpath "{{.UserHomeData}}/Library/Safari")
@@ -253,6 +276,9 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
   (subpath "{{.UserHomeData}}/Library/Application Support/BraveSoftware")
   (subpath "{{.UserHomeData}}/Library/Application Support/Arc")
   (subpath "{{.UserHomeData}}/Library/Application Support/Firefox")
+  (subpath "{{.UserHomeData}}/Library/Application Support/Cursor")
+  (subpath "{{.UserHomeData}}/Library/Application Support/Code")
+  (subpath "{{.UserHomeData}}/Library/Application Support/Antigravity")
   (literal "{{.UserHomeData}}/.npmrc")
   (subpath "{{.UserHomeData}}/.npmrc")
   (literal "{{.UserHomeData}}/.pypirc")
@@ -286,9 +312,74 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
   (literal "{{.UserHomeData}}/.profile"))
 {{end}}
 
+;; Parameterized -D HOME=... core credential, shell, browser & PolinRider IDE store lockdown (AIR-01 / RFC-2026-11-27-67)
+(deny file-read* file-write* file-link
+  (subpath (string-append user-home "/.ssh"))
+  (subpath (string-append user-home "/.aws"))
+  (subpath (string-append user-home "/.gnupg"))
+  (subpath (string-append user-home "/.kube"))
+  (subpath (string-append user-home "/.docker"))
+  (subpath (string-append user-home "/.fabrial"))
+  (subpath (string-append user-home "/.locksmith"))
+  (subpath (string-append user-home "/.config/gh"))
+  (subpath (string-append user-home "/.config/gcloud"))
+  (subpath (string-append user-home "/.config/opencode"))
+  (subpath (string-append user-home "/.azure"))
+  (subpath (string-append user-home "/.terraform.d"))
+  (subpath (string-append user-home "/.oci"))
+  (subpath (string-append user-home "/.claude"))
+  (subpath (string-append user-home "/.codex"))
+  (subpath (string-append user-home "/Library/Keychains"))
+  (subpath (string-append user-home "/Library/Cookies"))
+  (subpath (string-append user-home "/Library/Safari"))
+  (subpath (string-append user-home "/Library/Application Support/Google/Chrome"))
+  (subpath (string-append user-home "/Library/Application Support/BraveSoftware"))
+  (subpath (string-append user-home "/Library/Application Support/Arc"))
+  (subpath (string-append user-home "/Library/Application Support/Firefox"))
+  (literal (string-append user-home "/.vault-token"))
+  (subpath (string-append user-home "/.vault-token"))
+  (literal (string-append user-home "/.pgpass"))
+  (subpath (string-append user-home "/.pgpass"))
+  (literal (string-append user-home "/.my.cnf"))
+  (subpath (string-append user-home "/.my.cnf"))
+  (literal (string-append user-home "/.s3cfg"))
+  (subpath (string-append user-home "/.s3cfg"))
+  (literal (string-append user-home "/.boto"))
+  (subpath (string-append user-home "/.boto"))
+  (literal (string-append user-home "/.zsh_history"))
+  (literal (string-append user-home "/.bash_history"))
+  (literal (string-append user-home "/.psql_history"))
+  (literal (string-append user-home "/.rediscli_history"))
+  (literal (string-append user-home "/.zshenv"))
+  (literal (string-append user-home "/.zprofile"))
+  (literal (string-append user-home "/.zshrc"))
+  (literal (string-append user-home "/.bashrc"))
+  (literal (string-append user-home "/.bash_profile"))
+  (literal (string-append user-home "/.profile"))
+  (literal (string-append user-home "/.git-credentials"))
+  (subpath (string-append user-home "/.git-credentials"))
+  (literal (string-append user-home "/.netrc"))
+  (subpath (string-append user-home "/.netrc"))
+  (literal (string-append user-home "/.npmrc"))
+  (subpath (string-append user-home "/.npmrc"))
+  (literal (string-append user-home "/.pypirc"))
+  (subpath (string-append user-home "/.pypirc"))
+  (literal (string-append user-home "/.gem/credentials"))
+  (literal (string-append user-home "/.cargo/credentials"))
+  (literal (string-append user-home "/.cargo/credentials.toml"))
+  (subpath (string-append user-home "/.cursor"))
+  (subpath (string-append user-home "/.vscode"))
+  (subpath (string-append user-home "/.gemini"))
+  (subpath (string-append user-home "/.antigravity"))
+  (subpath (string-append user-home "/Library/Application Support/Cursor"))
+  (subpath (string-append user-home "/Library/Application Support/Code"))
+  (subpath (string-append user-home "/Library/Application Support/Antigravity"))
+  (subpath (string-append user-home "/.config/Cursor"))
+  (subpath (string-append user-home "/.config/Code")))
+
 ;; Fallback defense-in-depth regex for non-standard user profiles and volume mounts
 (deny file-read* file-write* file-link
-  (regex #"^(/System/Volumes/Data)?/(Users|home)/[^/]+/(\.(ssh|aws|gnupg|kube|docker|fabrial|locksmith|npmrc|pypirc|netrc|git-credentials|azure|terraform\.d|vault-token|oci|pgpass|my\.cnf|s3cfg|boto|claude|codex|zsh_history|bash_history|psql_history|rediscli_history|zshenv|zprofile|zshrc|bashrc|bash_profile|profile|config/gh|config/gcloud|config/opencode|cargo/credentials|gem/credentials)|Library/(Keychains|Cookies|Safari|Application Support/(Google/Chrome|BraveSoftware|Arc|Firefox)))"))
+  (regex #"^(/System/Volumes/Data)?/(Users|home)/[^/]+/(\.(ssh|aws|gnupg|kube|docker|fabrial|locksmith|npmrc|pypirc|netrc|git-credentials|azure|terraform\.d|vault-token|oci|pgpass|my\.cnf|s3cfg|boto|claude|codex|cursor|vscode|gemini|antigravity|zsh_history|bash_history|psql_history|rediscli_history|zshenv|zprofile|zshrc|bashrc|bash_profile|profile|config/gh|config/gcloud|config/opencode|config/[Cc]ursor|config/[Cc]ode|cargo/credentials|gem/credentials)|Library/(Keychains|Cookies|Safari|Application Support/(Google/Chrome|BraveSoftware|Arc|Firefox|[Cc]ursor|[Cc]ode|[Aa]ntigravity)))"))
 
 ;; Block Docker daemon socket (V-06: Localhost Pivoting)
 (deny file-read* file-write* file-link
@@ -370,11 +461,9 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
 {{end}}
 
 {{if .AllowedUnixSockets}}
-(allow network-outbound (remote unix-socket))
 {{range .AllowedUnixSockets}}
-;; Whitelisted Unix Domain Sockets (CVE-2026-25253: explicit IPC whitelist)
+;; Whitelisted Unix Domain Sockets (CVE-2026-25253: explicit per-socket IPC whitelist; no wildcard unix-socket)
 (allow network-outbound (literal "{{.}}") (subpath "{{.}}"))
-(allow file-read* file-write* (literal "{{.}}") (subpath "{{.}}"))
 {{end}}
 {{end}}
 `
@@ -401,6 +490,36 @@ func ValidateParamValue(s string) (string, error) {
 
 // SandboxExecArgs constructs parameterized sandbox-exec CLI arguments (-D WORKSPACE_ROOT=... -D SCRATCH_DIR=... -p <profile>).
 func SandboxExecArgs(workspaceRoot, scratchDir, profile string, cmdArgs []string) ([]string, error) {
+	return SandboxExecArgsWithHome("", workspaceRoot, scratchDir, profile, cmdArgs)
+}
+
+// SandboxExecArgsWithHome constructs parameterized sandbox-exec CLI arguments including optional
+// -D HOME=... binding for PolinRider / InfoStealer credential and IDE denials (AIR-01 / RFC-2026-11-27-67).
+func SandboxExecArgsWithHome(userHome, workspaceRoot, scratchDir, profile string, cmdArgs []string) ([]string, error) {
+	if userHome != "" {
+		if _, err := ValidateParamValue(userHome); err != nil {
+			return nil, err
+		}
+		if !filepath.IsAbs(userHome) {
+			return nil, fmt.Errorf("seatbelt: HOME parameter must be an absolute path")
+		}
+		if resolved, err := filepath.EvalSymlinks(userHome); err == nil && resolved != "" {
+			userHome = resolved
+		}
+		userHome = filepath.Clean(userHome)
+		if userHome != "/" {
+			userHome = strings.TrimRight(userHome, "/")
+		}
+		if _, err := ValidateParamValue(userHome); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := ValidateParamValue(workspaceRoot); err != nil {
+		return nil, err
+	}
+	if _, err := ValidateParamValue(scratchDir); err != nil {
+		return nil, err
+	}
 	if resolved, err := filepath.EvalSymlinks(workspaceRoot); err == nil && resolved != "" {
 		workspaceRoot = resolved
 	}
@@ -413,7 +532,10 @@ func SandboxExecArgs(workspaceRoot, scratchDir, profile string, cmdArgs []string
 	if _, err := ValidateParamValue(scratchDir); err != nil {
 		return nil, err
 	}
-	args := make([]string, 0, 6+len(cmdArgs))
+	args := make([]string, 0, 8+len(cmdArgs))
+	if userHome != "" {
+		args = append(args, "-D", "HOME="+userHome)
+	}
 	args = append(args,
 		"-D", "WORKSPACE_ROOT="+workspaceRoot,
 		"-D", "SCRATCH_DIR="+scratchDir,
@@ -440,16 +562,35 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		}
 	}
 
-	// Canonicalize paths to resolve symlinks
-	if resolved, err := filepath.EvalSymlinks(p.UserHome); err == nil {
-		p.UserHome = resolved
+	// Resolve symlinks including when the leaf does not yet exist by walking up to the nearest existing ancestor.
+	resolveBestEffort := func(target string) string {
+		if target == "" {
+			return target
+		}
+		cleaned := filepath.Clean(target)
+		if r, err := filepath.EvalSymlinks(cleaned); err == nil && r != "" {
+			return r
+		}
+		cur := cleaned
+		var tail []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return cleaned
+			}
+			tail = append([]string{filepath.Base(cur)}, tail...)
+			cur = parent
+			if r, err := filepath.EvalSymlinks(cur); err == nil && r != "" {
+				parts := append([]string{r}, tail...)
+				return filepath.Join(parts...)
+			}
+		}
 	}
-	if resolved, err := filepath.EvalSymlinks(p.WorkspaceRoot); err == nil {
-		p.WorkspaceRoot = resolved
-	}
-	if resolved, err := filepath.EvalSymlinks(p.ScratchDir); err == nil {
-		p.ScratchDir = resolved
-	}
+
+	// Canonicalize paths (including not-yet-created leaves under symlinked parents like /tmp -> /private/tmp)
+	p.UserHome = resolveBestEffort(p.UserHome)
+	p.WorkspaceRoot = resolveBestEffort(p.WorkspaceRoot)
+	p.ScratchDir = resolveBestEffort(p.ScratchDir)
 
 	rawUserHome := p.UserHome
 	rawWorkspaceRoot := p.WorkspaceRoot
@@ -460,7 +601,7 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		rawUserHomeData = path.Join("/System/Volumes/Data", filepath.ToSlash(rawUserHome))
 	}
 
-	expandAndEscapePaths := func(paths []string) ([]string, error) {
+	expandRawPaths := func(paths []string) ([]string, error) {
 		var out []string
 		for _, raw := range paths {
 			if _, err := ValidateParamValue(raw); err != nil {
@@ -473,6 +614,13 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 			if strings.HasPrefix(cleaned, "~/") {
 				cleaned = path.Join(filepath.ToSlash(rawUserHome), cleaned[2:])
 			}
+			out = append(out, cleaned)
+		}
+		return out, nil
+	}
+	escapePaths := func(paths []string) ([]string, error) {
+		var out []string
+		for _, cleaned := range paths {
 			escaped, err := EscapeSBPLString(cleaned)
 			if err != nil {
 				return nil, err
@@ -481,21 +629,166 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		}
 		return out, nil
 	}
+	expandAndEscapePaths := func(paths []string) ([]string, error) {
+		expanded, err := expandRawPaths(paths)
+		if err != nil {
+			return nil, err
+		}
+		return escapePaths(expanded)
+	}
 
 	var err error
-	if p.ExtraAllowRead, err = expandAndEscapePaths(p.ExtraAllowRead); err != nil {
+	rawExtraRead, err := expandRawPaths(p.ExtraAllowRead)
+	if err != nil {
 		return "", err
 	}
-	if p.ExtraAllowWrite, err = expandAndEscapePaths(p.ExtraAllowWrite); err != nil {
+	rawExtraWrite, err := expandRawPaths(p.ExtraAllowWrite)
+	if err != nil {
 		return "", err
 	}
-	if p.ExtraDenyRead, err = expandAndEscapePaths(p.ExtraDenyRead); err != nil {
+	rawExtraDenyRead, err := expandRawPaths(p.ExtraDenyRead)
+	if err != nil {
 		return "", err
 	}
-	if p.ExtraDenyWrite, err = expandAndEscapePaths(p.ExtraDenyWrite); err != nil {
+	rawExtraDenyWrite, err := expandRawPaths(p.ExtraDenyWrite)
+	if err != nil {
 		return "", err
 	}
-	if p.AllowedUnixSockets, err = expandAndEscapePaths(p.AllowedUnixSockets); err != nil {
+	if p.ExtraDenyRead, err = escapePaths(rawExtraDenyRead); err != nil {
+		return "", err
+	}
+	if p.ExtraDenyWrite, err = escapePaths(rawExtraDenyWrite); err != nil {
+		return "", err
+	}
+	rawAllowedSockets, err := expandRawPaths(p.AllowedUnixSockets)
+	if err != nil {
+		return "", err
+	}
+	isAncestorOrEqual := func(cand, target string) bool {
+		if cand == "" || target == "" {
+			return false
+		}
+		c := strings.ToLower(strings.TrimSuffix(path.Clean(filepath.ToSlash(cand)), "/"))
+		t := strings.ToLower(strings.TrimSuffix(path.Clean(filepath.ToSlash(target)), "/"))
+		if c == "" {
+			c = "/"
+		}
+		return c == t || strings.HasPrefix(t, c+"/")
+	}
+	isUntrustedProfile := strings.EqualFold(p.Profile, "untrusted-agent") || strings.EqualFold(p.Profile, "untrusted_agent")
+	// Unified deny list covering host credentials, IDE/browser stores, Docker sockets, user denies,
+	// and macOS host persistence directories (LaunchAgents/LaunchDaemons/Application Scripts).
+	effectiveDenies := append([]string(nil), landlock.DevAgentDefaultDenyPaths...)
+	effectiveDenies = append(effectiveDenies,
+		"~/Library/LaunchAgents",
+		"~/Library/LaunchDaemons",
+		"~/Library/Application Scripts",
+		"~/Library/Group Containers",
+		"/Library/LaunchAgents",
+		"/Library/LaunchDaemons",
+		"/System/Library/LaunchAgents",
+		"/System/Library/LaunchDaemons",
+		"/private/var/run/docker.sock",
+	)
+	effectiveDenies = append(effectiveDenies, rawExtraDenyRead...)
+	effectiveDenies = append(effectiveDenies, rawExtraDenyWrite...)
+
+	resolvedHome := resolveBestEffort(rawUserHome)
+	resolvedWS := resolveBestEffort(rawWorkspaceRoot)
+	resolvedScratch := resolveBestEffort(p.ScratchDir)
+
+	checkAllowedSocket := func(sock string) error {
+		if !filepath.IsAbs(sock) {
+			return fmt.Errorf("seatbelt: relative unix socket path %q rejected fail-closed", sock)
+		}
+		candidates := []string{sock}
+		if res := resolveBestEffort(sock); res != sock {
+			candidates = append(candidates, res)
+		}
+		for _, c := range candidates {
+			normSock := strings.ToLower(strings.TrimSuffix(path.Clean(filepath.ToSlash(c)), "/"))
+			if normSock == "/tmp" || normSock == "/private/tmp" ||
+				strings.Contains(normSock, "com.apple.launchd.") ||
+				config.IsForbiddenPath(c) ||
+				landlock.IsPathDenied(c, rawUserHome, effectiveDenies) ||
+				landlock.IsPathDenied(c, resolvedHome, effectiveDenies) ||
+				isAncestorOrEqual(c, rawUserHome) ||
+				isAncestorOrEqual(c, rawUserHomeData) ||
+				isAncestorOrEqual(c, resolvedHome) ||
+				isAncestorOrEqual(c, rawWorkspaceRoot) ||
+				isAncestorOrEqual(c, resolvedWS) ||
+				isAncestorOrEqual(c, p.ScratchDir) ||
+				isAncestorOrEqual(c, resolvedScratch) {
+				return fmt.Errorf("seatbelt: forbidden unix socket path %q rejected fail-closed", sock)
+			}
+			if isUntrustedProfile && (normSock == "/etc" || strings.HasPrefix(normSock, "/etc/") || normSock == "/private/etc" || strings.HasPrefix(normSock, "/private/etc/")) {
+				return fmt.Errorf("seatbelt: forbidden untrusted-agent unix socket path %q rejected fail-closed", sock)
+			}
+		}
+		return nil
+	}
+	// Validate raw (unescaped) expanded paths BEFORE EscapeSBPLString so EvalSymlinks/IsForbiddenPath see exact OS paths.
+	// Also append symlink-resolved socket paths (e.g. /tmp/foo.sock -> /private/tmp/foo.sock) so per-socket SBPL
+	// network-outbound rules work on Darwin without emitting a wildcard (remote unix-socket) rule.
+	expandedAllowedSockets := make([]string, 0, len(rawAllowedSockets)*2)
+	seenSock := make(map[string]bool, len(rawAllowedSockets)*2)
+	for _, sock := range rawAllowedSockets {
+		if err := checkAllowedSocket(sock); err != nil {
+			return "", err
+		}
+		if !seenSock[sock] {
+			seenSock[sock] = true
+			expandedAllowedSockets = append(expandedAllowedSockets, sock)
+		}
+		if res := resolveBestEffort(sock); res != "" && !seenSock[res] {
+			if err := checkAllowedSocket(res); err != nil {
+				return "", err
+			}
+			seenSock[res] = true
+			expandedAllowedSockets = append(expandedAllowedSockets, res)
+		}
+	}
+	checkExtraAllow := func(raw string, isWrite bool) error {
+		if !filepath.IsAbs(raw) {
+			return fmt.Errorf("seatbelt: relative extra allow path %q rejected fail-closed", raw)
+		}
+		candidates := []string{raw}
+		if res := resolveBestEffort(raw); res != raw {
+			candidates = append(candidates, res)
+		}
+		for _, c := range candidates {
+			normC := strings.ToLower(strings.TrimSuffix(path.Clean(filepath.ToSlash(c)), "/"))
+			if config.IsForbiddenPath(c) ||
+				landlock.IsPathDenied(c, rawUserHome, effectiveDenies) ||
+				landlock.IsPathDenied(c, resolvedHome, effectiveDenies) ||
+				isAncestorOrEqual(c, rawUserHome) ||
+				isAncestorOrEqual(c, rawUserHomeData) ||
+				isAncestorOrEqual(c, resolvedHome) {
+				return fmt.Errorf("seatbelt: forbidden extra allow path %q rejected fail-closed", raw)
+			}
+			if isUntrustedProfile && isWrite && (normC == "/etc" || strings.HasPrefix(normC, "/etc/") || normC == "/private/etc" || strings.HasPrefix(normC, "/private/etc/")) {
+				return fmt.Errorf("seatbelt: forbidden untrusted-agent write path %q rejected fail-closed", raw)
+			}
+		}
+		return nil
+	}
+	for _, extra := range rawExtraRead {
+		if err := checkExtraAllow(extra, false); err != nil {
+			return "", err
+		}
+	}
+	for _, extra := range rawExtraWrite {
+		if err := checkExtraAllow(extra, true); err != nil {
+			return "", err
+		}
+	}
+	if p.ExtraAllowRead, err = escapePaths(rawExtraRead); err != nil {
+		return "", err
+	}
+	if p.ExtraAllowWrite, err = escapePaths(rawExtraWrite); err != nil {
+		return "", err
+	}
+	if p.AllowedUnixSockets, err = escapePaths(expandedAllowedSockets); err != nil {
 		return "", err
 	}
 
