@@ -6,7 +6,9 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -283,9 +286,16 @@ func TestAIR04_EgressProxyHardening(t *testing.T) {
 	}
 
 	// 2b. TLS SNI mismatch over CONNECT (tunnel claims 127.0.0.1:<port>, ClientHello sends evil.attacker.com).
-	tlsUpstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var upstreamActive atomic.Int32
+	tlsUpstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
+	tlsUpstream.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateActive {
+			upstreamActive.Add(1)
+		}
+	}
+	tlsUpstream.StartTLS()
 	defer tlsUpstream.Close()
 	_, upstreamPortStr, _ := net.SplitHostPort(tlsUpstream.Listener.Addr().String())
 	upstreamPort, _ := strconv.Atoi(upstreamPortStr)
@@ -312,12 +322,21 @@ func TestAIR04_EgressProxyHardening(t *testing.T) {
 		t.Fatalf("expected 200 Connection Established before ClientHello, got err=%v resp=%v", err, respSNI)
 	}
 	tlsConn := tls.Client(connSNI, &tls.Config{
-		ServerName:         "evil.attacker.com",
-		InsecureSkipVerify: true,
+		ServerName: "evil.attacker.com",
+		MinVersion: tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{
+			tls.SecP384r1MLKEM1024,
+		},
+		RootCAs: tlsUpstream.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
 	})
 	_ = tlsConn.SetDeadline(time.Now().Add(2 * time.Second))
-	if hsErr := tlsConn.Handshake(); hsErr == nil {
+	hsErr := tlsConn.Handshake()
+	if hsErr == nil {
 		t.Fatalf("AIR-04 VIOLATION: TLS handshake succeeded despite ClientHello SNI mismatch (evil.attacker.com)!")
+	}
+	var hostErr x509.HostnameError
+	if errors.As(hsErr, &hostErr) || upstreamActive.Load() > 0 {
+		t.Fatalf("AIR-04 VIOLATION: SNI mismatch reached upstream TLS handshake (upstreamActive=%d, err=%v) instead of being dropped by proxy", upstreamActive.Load(), hsErr)
 	}
 
 	// 3. Plain HTTP Keep-Alive Host smuggling defense.
