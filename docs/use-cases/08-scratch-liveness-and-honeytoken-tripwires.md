@@ -40,4 +40,4 @@ airlock run --profile untrusted-agent --honeytokens --allow-egress api.anthropic
 - A `0600` manifest is written to host-only `rootDir/.canaries.json` (never exposed to child processes; `AIRLOCK_CANARY_MANIFEST` is unconditionally scrubbed from the child environment).
 - **`airlock/pkg/proxy`** scans plaintext HTTP URLs/headers/bodies (up to 1 MiB) and DNS QNAME labels for raw, lowercase, hex, Base64-unpadded, and URL-encoded canary variants.
 - **`conjoiner`** inspects `AIRLOCK_CANARY_MANIFEST` via `os.OpenRoot` + symlink refusal to catch canary leakage in MCP JSON-RPC arguments and tool call ledgers.
-- On match: egress is blocked (`403 Forbidden` / `NXDOMAIN`), a zero-plaintext audit record (`canary_id` + `value_sha256` only) is logged, and `CANARY_TRIPWIRE_TRIGGERED` is streamed to `~/.argus/argus.sock`.
+- On match: egress is blocked (`403 Forbidden` / `NXDOMAIN`), a zero-plaintext audit record (`canary_id` + `value_sha512` only) is logged, and `CANARY_TRIPWIRE_TRIGGERED` is streamed to `~/.argus/argus.sock`.

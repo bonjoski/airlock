@@ -2,8 +2,7 @@ package mcp
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -25,6 +24,7 @@ var (
 	ubToolRe      = regexp.MustCompile(`^[a-z][a-z0-9_]{2,63}$`)
 	blprKeyIDRe   = regexp.MustCompile(`^spiffe://bonjoski\.local/session/sess_[0-9A-Za-z]+$`)
 	blprSessionRe = regexp.MustCompile(`^sess_[0-9A-Za-z]+$`)
+	blprSHA512Re  = regexp.MustCompile(`^[a-f0-9]{128}$`)
 	blprSHA256Re  = regexp.MustCompile(`^[a-f0-9]{64}$`)
 	blprGitSHARe  = regexp.MustCompile(`^[a-f0-9]{7,64}$`)
 )
@@ -326,12 +326,13 @@ func TestMCP_BLPRReceiptRejectsSymlinkDir(t *testing.T) {
 		}
 	})
 
-	// 3. Valid non-symlink receipt dir + mock Locksmith sign_dsse produces schema-valid, Ed25519-verified BLPR-v1 receipt (0600)
+	// 3. Valid non-symlink receipt dir + mock Locksmith sign_dsse produces schema-valid, ML-DSA-87-verified BLPR-v2 receipt (0600)
 	t.Run("SignedBLPRv1ReceiptValidAndMode0600", func(t *testing.T) {
-		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 		if err != nil {
-			t.Fatalf("GenerateKey: %v", err)
+			t.Fatalf("GenerateKey(MLDSA87): %v", err)
 		}
+		pub := priv.PublicKey()
 
 		sockPath := fmt.Sprintf("/tmp/airlock-dsse-test-%d-%d.sock", os.Getpid(), time.Now().UnixNano()%100000)
 		l, err := net.Listen("unix", sockPath)
@@ -362,7 +363,10 @@ func TestMCP_BLPRReceiptRejectsSymlinkDir(t *testing.T) {
 					if err != nil {
 						return
 					}
-					sig := ed25519.Sign(priv, pae)
+					sig, err := priv.Sign(nil, pae, nil)
+					if err != nil {
+						return
+					}
 					_ = json.NewEncoder(c).Encode(protocol.SignDSSEResponse{
 						Status: protocol.StatusGranted,
 						KeyID:  "spiffe://bonjoski.local/session/" + req.SessionID,
@@ -432,8 +436,8 @@ func TestMCP_BLPRReceiptRejectsSymlinkDir(t *testing.T) {
 		if err != nil {
 			t.Fatalf("decode sig: %v", err)
 		}
-		if !ed25519.Verify(pub, PAE(env.PayloadType, payloadBytes), sigBytes) {
-			t.Fatal("DSSE Ed25519 signature verification failed")
+		if err := mldsa.Verify(pub, PAE(env.PayloadType, payloadBytes), sigBytes, nil); err != nil {
+			t.Fatalf("DSSE ML-DSA-87 signature verification failed: %v", err)
 		}
 
 		var stmt Statement
@@ -443,8 +447,8 @@ func TestMCP_BLPRReceiptRejectsSymlinkDir(t *testing.T) {
 		if stmt.Type != StatementTypeV1 || stmt.PredicateType != PredicateTypeV1 {
 			t.Errorf("unexpected statement/predicate types: %q / %q", stmt.Type, stmt.PredicateType)
 		}
-		if len(stmt.Subject) == 0 || !blprSHA256Re.MatchString(stmt.Subject[0].Digest["sha256"]) {
-			t.Errorf("invalid subject digest: %+v", stmt.Subject)
+		if len(stmt.Subject) == 0 || !blprSHA512Re.MatchString(stmt.Subject[0].Digest["sha512"]) || !blprSHA256Re.MatchString(stmt.Subject[0].Digest["sha256"]) {
+			t.Errorf("expected dual sha512+sha256 digests in subject, got: %+v", stmt.Subject)
 		}
 		if stmt.Predicate.SchemaVersion != BLPRSchemaVersion || !ubReceiptIDRe.MatchString(stmt.Predicate.ReceiptID) {
 			t.Errorf("invalid predicate header: %+v", stmt.Predicate)
@@ -492,6 +496,66 @@ func TestMCP_BLPRReceiptRejectsSymlinkDir(t *testing.T) {
 		}
 		if len(env.Signatures) != 0 {
 			t.Errorf("expected 0 signatures in unsigned local mode, got %d", len(env.Signatures))
+		}
+	})
+
+	// 5. HandleVet MUST fail closed (never swallow EmitReceipt signing errors) under AIRLOCK_REQUIRE_SIGNED_RECEIPTS=1 + AIRLOCK_CNSA2_STRICT=1
+	t.Run("HandleVetFailsClosedOnDowngradedSignature", func(t *testing.T) {
+		sockPath := fmt.Sprintf("/tmp/airlock-vet-downgrade-%d-%d.sock", os.Getpid(), time.Now().UnixNano()%100000)
+		l, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatalf("listen mock locksmith: %v", err)
+		}
+		defer func() {
+			_ = l.Close()
+			_ = os.Remove(sockPath)
+		}()
+		go func() {
+			for {
+				conn, aerr := l.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer c.Close()
+					var req protocol.SignDSSERequest
+					if err := json.NewDecoder(c).Decode(&req); err != nil {
+						return
+					}
+					_ = json.NewEncoder(c).Encode(protocol.SignDSSEResponse{
+						Status: protocol.StatusGranted,
+						KeyID:  "spiffe://bonjoski.local/session/" + req.SessionID,
+						SigB64: base64.StdEncoding.EncodeToString(make([]byte, 64)),
+					})
+				}(conn)
+			}
+		}()
+
+		strictDir := filepath.Join(t.TempDir(), "receipts-strict")
+		if err := os.MkdirAll(strictDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("FABRIAL_RECEIPT_DIR", strictDir)
+		t.Setenv("FABRIAL_SESSION_ID", "sess_01JDX9STRICT01")
+		t.Setenv("LOCKSMITH_SOCKET", sockPath)
+		t.Setenv("AIRLOCK_REQUIRE_SIGNED_RECEIPTS", "1")
+		t.Setenv("AIRLOCK_CNSA2_STRICT", "1")
+
+		rawArgs, _ := json.Marshal(map[string]any{
+			"command":      "npm install lodash",
+			"strict":       true,
+			"emit_receipt": true,
+			"workspace":    t.TempDir(),
+		})
+		res, err := handler.HandleVet(context.Background(), rawArgs)
+		if err != nil {
+			t.Fatalf("HandleVet transport error: %v", err)
+		}
+		if res == nil || !res.IsError {
+			t.Fatalf("expected HandleVet to fail closed on downgraded 64B signature under AIRLOCK_CNSA2_STRICT=1, got IsError=%v", res != nil && res.IsError)
+		}
+		if entries, _ := os.ReadDir(strictDir); len(entries) != 0 {
+			t.Fatalf("expected 0 receipt files written on signing failure, found %d", len(entries))
 		}
 	})
 }

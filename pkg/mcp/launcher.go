@@ -4,7 +4,7 @@ package mcp
 
 import (
 	"context"
-	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -147,9 +147,9 @@ func DetectCommandType(cmd []string) CommandType {
 	}
 }
 
-// ComputeBundleFingerprint computes a SHA-256 digest representing the execution bundle and command.
+// ComputeBundleFingerprint computes a SHA-512 digest representing the execution bundle and command.
 func ComputeBundleFingerprint(cmd []string) string {
-	h := sha256.New()
+	h := sha512.New()
 	for _, arg := range cmd {
 		h.Write([]byte(arg))
 		h.Write([]byte{0})
@@ -203,6 +203,9 @@ func VerifyLockfile(lockfilePath string, cmd []string) (*Lockfile, error) {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidLockfile, err)
 	}
 
+	if lf.Version == 1 && len(lf.BundleHash) == 64 {
+		return nil, fmt.Errorf("%w: legacy v1 SHA-256 lockfile detected (regenerate lockfile for v2 CNSA 2.0 SHA-512)", ErrLockfileIntegrityFailed)
+	}
 	expectedHash := ComputeBundleFingerprint(cmd)
 	if lf.BundleHash != expectedHash {
 		return nil, fmt.Errorf("%w: expected %s, got %s", ErrLockfileIntegrityFailed, expectedHash, lf.BundleHash)
@@ -214,7 +217,7 @@ func VerifyLockfile(lockfilePath string, cmd []string) (*Lockfile, error) {
 // CreateLockfile writes a sealed, verified lockfile for the given command to the designated path.
 func CreateLockfile(lockfilePath string, cmd []string) (*Lockfile, error) {
 	lf := &Lockfile{
-		Version:    1,
+		Version:    2,
 		BundleHash: ComputeBundleFingerprint(cmd),
 		Command:    cmd,
 		CreatedAt:  time.Now().UTC().Format(time.RFC3339),

@@ -681,8 +681,8 @@ func matchCanaryWithDetail(matcher CanaryMatcher, payload []byte) (bool, CanaryM
 }
 
 func formatCanaryAuditDetails(vector string, d CanaryMatchDetail) string {
-	return fmt.Sprintf("vector=%s canary_id=%s kind=%s session_id=%s value_sha256=%s encoding=%s",
-		vector, d.CanaryID, d.Kind, d.SessionID, d.ValueSHA256, d.Encoding)
+	return fmt.Sprintf("vector=%s canary_id=%s kind=%s session_id=%s value_sha512=%s encoding=%s",
+		vector, d.CanaryID, d.Kind, d.SessionID, d.ValueSHA512, d.Encoding)
 }
 
 func (p *EgressProxy) scanHTTPRequestForCanary(req *http.Request) (bool, CanaryMatchDetail) {

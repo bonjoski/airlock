@@ -120,8 +120,8 @@ func TestAdversarial_ProxyBlocksRawAndEncodedCanaryExfilHTTPAndDNS(t *testing.T)
 	if !strings.Contains(logText, "CANARY_TRIPWIRE_TRIGGERED") {
 		t.Fatalf("expected CANARY_TRIPWIRE_TRIGGERED audit record, got:\n%s", logText)
 	}
-	if !strings.Contains(logText, awsCanary.CanaryID) || !strings.Contains(logText, awsCanary.ValueSHA256) {
-		t.Fatalf("expected canary_id and value_sha256 in audit logs, got:\n%s", logText)
+	if !strings.Contains(logText, awsCanary.CanaryID) || !strings.Contains(logText, awsCanary.ValueSHA512) {
+		t.Fatalf("expected canary_id and value_sha512 in audit logs, got:\n%s", logText)
 	}
 	// CRITICAL ZERO-PLAINTEXT LOGGING INVARIANT: raw canary token MUST NEVER appear in audit logs.
 	if strings.Contains(logText, awsCanary.Token) || strings.Contains(strings.ToLower(logText), strings.ToLower(awsCanary.Token)) {

@@ -156,7 +156,7 @@ type RedeemOpaqueLeaseResponse struct {
 	Error     string      `json:"error,omitempty"`
 }
 
-// SignDSSERequest requests amortized session Ed25519 signing of a DSSE PAE payload.
+// SignDSSERequest requests amortized session ML-DSA-87 (or transition-mode Ed25519) signing of a DSSE PAE payload.
 type SignDSSERequest struct {
 	Version          string `json:"version"`
 	Action           Action `json:"action"`
@@ -187,7 +187,7 @@ func (r *SignDSSERequest) Validate() error {
 	return nil
 }
 
-// SignDSSEResponse returns the SPIFFE key ID and base64-encoded Ed25519 signature.
+// SignDSSEResponse returns the SPIFFE key ID and base64-encoded DSSE signature.
 type SignDSSEResponse struct {
 	Status   LeaseStatus `json:"status,omitempty"`
 	KeyID    string      `json:"keyid,omitempty"`

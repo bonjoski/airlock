@@ -459,7 +459,10 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 		for _, leaseID := range args.SecretLeases {
 			envVar, secretBytes, cleanup, err := lsClient.RedeemOpaqueLease(ctx, leaseID, sessionID)
 			if err != nil {
-				rcptID, _ := emitExecReceipt(VerdictDeny, "AIRLOCK_LEASE_DENIED", ExitSecretGuardBlock, airgap, len(args.SecretLeases))
+				rcptID, rcptErr := emitExecReceipt(VerdictDeny, "AIRLOCK_LEASE_DENIED", ExitSecretGuardBlock, airgap, len(args.SecretLeases))
+				if rcptErr != nil {
+					return receiptErrorResult(rcptErr), nil
+				}
 				return NewUBMCPErrorResult(&UBMCPError{
 					Code:           "AIRLOCK_LEASE_DENIED",
 					ExitCode:       ExitSecretGuardBlock,
@@ -519,7 +522,10 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 	eng, err := sandbox.NewEngine(opts)
 	if err != nil {
 		clear(injectedEnv)
-		rcptID, _ := emitExecReceipt(VerdictDeny, "AIRLOCK_SANDBOX_DENIED", ExitSandboxViolation, airgap, len(redeemed))
+		rcptID, rcptErr := emitExecReceipt(VerdictDeny, "AIRLOCK_SANDBOX_DENIED", ExitSandboxViolation, airgap, len(redeemed))
+		if rcptErr != nil {
+			return receiptErrorResult(rcptErr), nil
+		}
 		return NewUBMCPErrorResult(&UBMCPError{
 			Code:           "AIRLOCK_SANDBOX_DENIED",
 			ExitCode:       ExitSandboxViolation,
@@ -558,15 +564,8 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 			clear(rawOut)
 			clear(rawErr)
 			rcptID, rcptErr := emitExecReceipt(VerdictDeny, "AIRLOCK_SECRET_LEAK_BLOCKED", ExitSecretGuardBlock, airgap, len(redeemed))
-			if rcptErr != nil && errors.Is(rcptErr, ErrReceiptSymlinkPolicy) {
-				return NewUBMCPErrorResult(&UBMCPError{
-					Code:           "AIRLOCK_RECEIPT_POLICY_DENIED",
-					ExitCode:       ExitPolicyDeny,
-					Retryable:      false,
-					Summary:        "Refused receipt persistence because FABRIAL_RECEIPT_DIR failed non-symlink verification.",
-					RemediationCmd: "fabrial doctor --fix",
-					Why:            "Receipt directories must be real user-owned directories (O_NOFOLLOW).",
-				}), nil
+			if rcptErr != nil {
+				return receiptErrorResult(rcptErr), nil
 			}
 			return NewUBMCPErrorResult(&UBMCPError{
 				Code:           "AIRLOCK_SECRET_LEAK_BLOCKED",
@@ -586,7 +585,10 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 
 	// 8. Classify Argus pre-exec vetting block vs. sandbox confinement violation vs. regular execution result
 	if execErr != nil && strings.Contains(execErr.Error(), "Argus static analysis") {
-		rcptID, _ := emitExecReceipt(VerdictDeny, "AIRLOCK_VET_BLOCKED", ExitSupplyChainBlock, airgap, len(redeemed))
+		rcptID, rcptErr := emitExecReceipt(VerdictDeny, "AIRLOCK_VET_BLOCKED", ExitSupplyChainBlock, airgap, len(redeemed))
+		if rcptErr != nil {
+			return receiptErrorResult(rcptErr), nil
+		}
 		return NewUBMCPErrorResult(&UBMCPError{
 			Code:           "AIRLOCK_VET_BLOCKED",
 			ExitCode:       ExitSupplyChainBlock,
@@ -601,7 +603,10 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 	}
 
 	if (exitCode != 0 || execErr != nil) && isSandboxDenial(execErr, redactedStderr, redactedStdout) {
-		rcptID, _ := emitExecReceipt(VerdictDeny, "AIRLOCK_SANDBOX_DENIED", ExitSandboxViolation, airgap, len(redeemed))
+		rcptID, rcptErr := emitExecReceipt(VerdictDeny, "AIRLOCK_SANDBOX_DENIED", ExitSandboxViolation, airgap, len(redeemed))
+		if rcptErr != nil {
+			return receiptErrorResult(rcptErr), nil
+		}
 		detail := strings.TrimSpace(redactedStderr)
 		if detail == "" && execErr != nil {
 			detail = execErr.Error()
@@ -626,15 +631,8 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 		ffCode = "AIRLOCK_COMMAND_FAILED"
 	}
 	rcptID, rcptErr := emitExecReceipt(verdict, ffCode, exitCode, airgap, len(redeemed))
-	if rcptErr != nil && errors.Is(rcptErr, ErrReceiptSymlinkPolicy) {
-		return NewUBMCPErrorResult(&UBMCPError{
-			Code:           "AIRLOCK_RECEIPT_POLICY_DENIED",
-			ExitCode:       ExitPolicyDeny,
-			Retryable:      false,
-			Summary:        "Refused receipt persistence because FABRIAL_RECEIPT_DIR failed non-symlink verification.",
-			RemediationCmd: "fabrial doctor --fix",
-			Why:            "Receipt directories must be real user-owned directories (O_NOFOLLOW).",
-		}), nil
+	if rcptErr != nil {
+		return receiptErrorResult(rcptErr), nil
 	}
 
 	res := ExecResult{
@@ -807,15 +805,8 @@ func (h *DefaultToolHandler) HandleVet(ctx context.Context, rawArgs json.RawMess
 			},
 			FixForwardCode: ffCode,
 		})
-		if rcptErr != nil && errors.Is(rcptErr, ErrReceiptSymlinkPolicy) {
-			return NewUBMCPErrorResult(&UBMCPError{
-				Code:           "AIRLOCK_RECEIPT_POLICY_DENIED",
-				ExitCode:       ExitPolicyDeny,
-				Retryable:      false,
-				Summary:        "Refused receipt persistence because FABRIAL_RECEIPT_DIR failed non-symlink verification.",
-				RemediationCmd: "fabrial doctor --fix",
-				Why:            "Receipt directories must be real user-owned directories (O_NOFOLLOW).",
-			}), nil
+		if rcptErr != nil {
+			return receiptErrorResult(rcptErr), nil
 		}
 		rcptID = id
 	}
@@ -1009,4 +1000,27 @@ func (h *DefaultToolHandler) HandlePolicyCheck(ctx context.Context, rawArgs json
 		Content: []ContentItem{{Type: "text", Text: string(resBytes)}},
 		IsError: false,
 	}, nil
+}
+
+func receiptErrorResult(rcptErr error) *CallToolResult {
+	if errors.Is(rcptErr, ErrReceiptSymlinkPolicy) {
+		return NewUBMCPErrorResult(&UBMCPError{
+			Code:           "AIRLOCK_RECEIPT_POLICY_DENIED",
+			ExitCode:       ExitPolicyDeny,
+			Retryable:      false,
+			Summary:        "Refused receipt persistence because FABRIAL_RECEIPT_DIR failed non-symlink verification.",
+			RemediationCmd: "fabrial doctor --fix",
+			Why:            "Receipt directories must be real user-owned directories (O_NOFOLLOW).",
+			DeepWhy:        rcptErr.Error(),
+		})
+	}
+	return NewUBMCPErrorResult(&UBMCPError{
+		Code:           "AIRLOCK_RECEIPT_SIGNING_FAILED",
+		ExitCode:       ExitPolicyDeny,
+		Retryable:      false,
+		Summary:        "Failed to sign or persist BLPR receipt (fail-closed).",
+		RemediationCmd: "locksmith status && fabrial doctor",
+		Why:            "When receipt signing is required or a signing downgrade/error occurs, Airlock fails closed rather than dropping audit evidence.",
+		DeepWhy:        rcptErr.Error(),
+	})
 }

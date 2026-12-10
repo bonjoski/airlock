@@ -2,8 +2,7 @@ package secrets
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -100,10 +99,11 @@ func TestAdversarial_OpaqueLeaseRedeemAndSignDSSE(t *testing.T) {
 		t.Skip("Unix domain sockets not supported on Windows")
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
-		t.Fatalf("failed to generate ed25519 key: %v", err)
+		t.Fatalf("failed to generate ML-DSA-87 key: %v", err)
 	}
+	pub := priv.PublicKey()
 
 	sockPath := fmt.Sprintf("/tmp/airlock-opaque-adv-%d-%d.sock", os.Getpid(), time.Now().UnixNano()%100000)
 	l, err := net.Listen("unix", sockPath)
@@ -165,7 +165,30 @@ func TestAdversarial_OpaqueLeaseRedeemAndSignDSSE(t *testing.T) {
 						})
 						return
 					}
-					sig := ed25519.Sign(priv, pae)
+					if sessID == "sess_downgrade" {
+						_ = json.NewEncoder(c).Encode(protocol.SignDSSEResponse{
+							Status: protocol.StatusGranted,
+							KeyID:  "spiffe://bonjoski.local/session/" + sessID,
+							SigB64: base64.StdEncoding.EncodeToString(make([]byte, 64)),
+						})
+						return
+					}
+					if sessID == "sess_badlen" {
+						_ = json.NewEncoder(c).Encode(protocol.SignDSSEResponse{
+							Status: protocol.StatusGranted,
+							KeyID:  "spiffe://bonjoski.local/session/" + sessID,
+							SigB64: base64.StdEncoding.EncodeToString(make([]byte, 32)),
+						})
+						return
+					}
+					sig, err := priv.Sign(nil, pae, nil)
+					if err != nil {
+						_ = json.NewEncoder(c).Encode(protocol.SignDSSEResponse{
+							Status: protocol.StatusDenied,
+							Error:  "sign failed",
+						})
+						return
+					}
 					_ = json.NewEncoder(c).Encode(protocol.SignDSSEResponse{
 						Status: protocol.StatusGranted,
 						KeyID:  "spiffe://bonjoski.local/session/" + sessID,
@@ -212,7 +235,21 @@ func TestAdversarial_OpaqueLeaseRedeemAndSignDSSE(t *testing.T) {
 	if keyID != "spiffe://bonjoski.local/session/sess_alpha01" {
 		t.Fatalf("unexpected keyID: %q", keyID)
 	}
-	if !ed25519.Verify(pub, pae, sig) {
-		t.Fatal("Ed25519 verification of SignDSSE signature failed")
+	if err := mldsa.Verify(pub, pae, sig, nil); err != nil {
+		t.Fatalf("ML-DSA-87 verification of SignDSSE signature failed: %v", err)
+	}
+
+	// 5. Invalid 32-byte signature MUST fail closed unconditionally
+	if _, _, err := client.SignDSSE(context.Background(), "sess_badlen", pae); err == nil {
+		t.Fatal("expected invalid 32-byte DSSE signature to be rejected fail-closed")
+	}
+
+	// 6. Legacy 64-byte signature is allowed in transition mode, but MUST fail closed when AIRLOCK_CNSA2_STRICT=1
+	if _, sig64, err := client.SignDSSE(context.Background(), "sess_downgrade", pae); err != nil || len(sig64) != 64 {
+		t.Fatalf("expected legacy 64-byte DSSE signature to be allowed in default transition mode, got len=%d err=%v", len(sig64), err)
+	}
+	t.Setenv("AIRLOCK_CNSA2_STRICT", "1")
+	if _, _, err := client.SignDSSE(context.Background(), "sess_downgrade", pae); err == nil {
+		t.Fatal("expected downgraded 64-byte DSSE signature to be rejected fail-closed under AIRLOCK_CNSA2_STRICT=1")
 	}
 }

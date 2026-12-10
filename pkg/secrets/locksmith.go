@@ -308,8 +308,8 @@ func (c *LocksmithClient) RedeemOpaqueLease(ctx context.Context, leaseID, sessio
 	return resp.EnvVar, secretBytes, cleanup, nil
 }
 
-// SignDSSE requests amortized session Ed25519 signing of a DSSE PAE byte slice
-// over LOCKSMITH_SOCKET for BLPR-v1 receipt attestation.
+// SignDSSE requests amortized session ML-DSA-87 (or transition-mode Ed25519) signing of a DSSE PAE byte slice
+// over LOCKSMITH_SOCKET for BLPR receipt attestation.
 func (c *LocksmithClient) SignDSSE(ctx context.Context, sessionID string, pae []byte) (string, []byte, error) {
 	if len(pae) == 0 {
 		return "", nil, errors.New("airlock: DSSE PAE payload cannot be empty")
@@ -380,8 +380,20 @@ func (c *LocksmithClient) SignDSSE(ctx context.Context, sessionID string, pae []
 	if err != nil {
 		return "", nil, fmt.Errorf("airlock: failed to decode DSSE signature: %w", err)
 	}
-	if len(sigBytes) == 0 {
-		return "", nil, errors.New("airlock: sign_dsse returned empty signature")
+	const (
+		mldsa87SigSize       = 4627
+		legacyEd25519SigSize = 64
+	)
+	strictCNSA2 := os.Getenv("AIRLOCK_CNSA2_STRICT") == "1"
+	switch len(sigBytes) {
+	case mldsa87SigSize:
+		// CNSA 2.0 ML-DSA-87 signature
+	case legacyEd25519SigSize:
+		if strictCNSA2 {
+			return "", nil, fmt.Errorf("airlock: sign_dsse returned legacy 64-byte signature while AIRLOCK_CNSA2_STRICT=1 requires %d-byte ML-DSA-87", mldsa87SigSize)
+		}
+	default:
+		return "", nil, fmt.Errorf("airlock: sign_dsse returned invalid DSSE signature length %d (want %d ML-DSA-87)", len(sigBytes), mldsa87SigSize)
 	}
 
 	return keyID, sigBytes, nil

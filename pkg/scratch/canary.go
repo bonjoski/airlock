@@ -3,6 +3,7 @@ package scratch
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,8 +35,9 @@ type CanaryDescriptor struct {
 	SessionID   string     `json:"session_id"`
 	CanaryID    string     `json:"canary_id"`
 	Kind        CanaryKind `json:"kind"`
-	Prefix      string     `json:"prefix"`       // e.g. "AKIATRIP"
-	ValueSHA256 string     `json:"value_sha256"` // SHA-256 of secret value for zero-plaintext logging
+	Prefix      string     `json:"prefix"`                  // e.g. "AKIATRIP"
+	ValueSHA512 string     `json:"value_sha512"`            // SHA-512 of secret value for zero-plaintext logging
+	ValueSHA256 string     `json:"value_sha256,omitempty"`  // Dual SHA-256 interop digest for legacy canary consumers
 	Token       string     `json:"token"`        // exact canary token for in-memory matching
 	PlantedRel  string     `json:"planted_rel"`  // relative path inside HomeDir
 	CreatedAt   int64      `json:"created_at"`
@@ -85,7 +87,13 @@ func randomHex(numBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
+func sha512Hex(val string) string {
+	sum := sha512.Sum512([]byte(val))
+	return hex.EncodeToString(sum[:])
+}
+
 func sha256Hex(val string) string {
+	// cbom:ignore-non-crypto reason="backward-compatible canary alert interop alongside value_sha512"
 	sum := sha256.Sum256([]byte(val))
 	return hex.EncodeToString(sum[:])
 }
@@ -152,6 +160,7 @@ func seedCanaries(rootDir, homeDir, sessionID, activeProfile string, extra []Can
 				CanaryID:    canaryID,
 				Kind:        CanaryAWS,
 				Prefix:      "AKIATRIP",
+				ValueSHA512: sha512Hex(accessKey),
 				ValueSHA256: sha256Hex(accessKey),
 				Token:       accessKey,
 				PlantedRel:  filepath.ToSlash(relPath),
@@ -162,6 +171,7 @@ func seedCanaries(rootDir, homeDir, sessionID, activeProfile string, extra []Can
 				CanaryID:    canaryID + "-sk",
 				Kind:        CanaryAWS,
 				Prefix:      "airlocktrip",
+				ValueSHA512: sha512Hex(secretKey),
 				ValueSHA256: sha256Hex(secretKey),
 				Token:       secretKey,
 				PlantedRel:  filepath.ToSlash(relPath),
@@ -188,6 +198,7 @@ func seedCanaries(rootDir, homeDir, sessionID, activeProfile string, extra []Can
 				CanaryID:    canaryID,
 				Kind:        CanarySSH,
 				Prefix:      "AIRLOCKTRIPSSH",
+				ValueSHA512: sha512Hex(sshMarker),
 				ValueSHA256: sha256Hex(sshMarker),
 				Token:       sshMarker,
 				PlantedRel:  filepath.ToSlash(relPath),
@@ -217,6 +228,7 @@ func seedCanaries(rootDir, homeDir, sessionID, activeProfile string, extra []Can
 				CanaryID:    canaryID,
 				Kind:        CanaryGitHub,
 				Prefix:      "ghp_TRIP",
+				ValueSHA512: sha512Hex(ghToken),
 				ValueSHA256: sha256Hex(ghToken),
 				Token:       ghToken,
 				PlantedRel:  filepath.ToSlash(relPath),

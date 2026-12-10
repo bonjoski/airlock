@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"net/url"
@@ -21,7 +22,7 @@ type CanaryMatchDetail struct {
 	CanaryID    string
 	Kind        string
 	SessionID   string
-	ValueSHA256 string
+	ValueSHA512 string
 	Encoding    string
 }
 
@@ -30,7 +31,7 @@ type canaryPattern struct {
 	canaryID    string
 	kind        string
 	sessionID   string
-	valueSHA256 string
+	valueSHA512 string
 	encoding    string
 }
 
@@ -59,7 +60,7 @@ func NewSessionCanaryMatcher(canaries []scratch.CanaryDescriptor) *SessionCanary
 			canaryID:    desc.CanaryID,
 			kind:        string(desc.Kind),
 			sessionID:   desc.SessionID,
-			valueSHA256: desc.ValueSHA256,
+			valueSHA512: desc.ValueSHA512,
 			encoding:    encoding,
 		})
 	}
@@ -68,6 +69,10 @@ func NewSessionCanaryMatcher(canaries []scratch.CanaryDescriptor) *SessionCanary
 		tok := strings.TrimSpace(c.Token)
 		if tok == "" {
 			continue
+		}
+		if c.ValueSHA512 == "" {
+			sum := sha512.Sum512([]byte(tok))
+			c.ValueSHA512 = hex.EncodeToString(sum[:])
 		}
 		addPattern(c, "raw", tok)
 		lower := strings.ToLower(tok)
@@ -124,7 +129,7 @@ func (m *SessionCanaryMatcher) MatchDetail(payload []byte) (CanaryMatchDetail, b
 				CanaryID:    pat.canaryID,
 				Kind:        pat.kind,
 				SessionID:   pat.sessionID,
-				ValueSHA256: pat.valueSHA256,
+				ValueSHA512: pat.valueSHA512,
 				Encoding:    pat.encoding,
 			}, true
 		}
@@ -139,7 +144,7 @@ func (m *SessionCanaryMatcher) MatchDetail(payload []byte) (CanaryMatchDetail, b
 					CanaryID:    pat.canaryID,
 					Kind:        pat.kind,
 					SessionID:   pat.sessionID,
-					ValueSHA256: pat.valueSHA256,
+					ValueSHA512: pat.valueSHA512,
 					Encoding:    pat.encoding,
 				}, true
 			}

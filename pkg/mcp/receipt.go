@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -244,7 +245,9 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 	}
 
 	receiptID := GenerateReceiptID()
-	digest := sha256.Sum256(params.SubjectData)
+	digest512 := sha512.Sum512(params.SubjectData)
+	// cbom:ignore-non-crypto reason="external in-toto/SLSA interop digest alongside sha512"
+	digest256 := sha256.Sum256(params.SubjectData)
 	subjectName := strings.TrimSpace(params.SubjectName)
 	if subjectName == "" {
 		subjectName = "airlock-exec"
@@ -261,7 +264,7 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 	headSHA := resolveWorktreeHeadSHA(params.WorkspaceRoot)
 	ver := strings.TrimSpace(version.Version)
 	if ver == "" {
-		ver = "0.12.1"
+		ver = "0.13.5"
 	}
 
 	buildStatement := func(proven bool, sigMode string) ([]byte, error) {
@@ -274,8 +277,11 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 			Type: StatementTypeV1,
 			Subject: []Subject{
 				{
-					Name:   subjectName,
-					Digest: map[string]string{"sha256": hex.EncodeToString(digest[:])},
+					Name: subjectName,
+					Digest: map[string]string{
+						"sha512": hex.EncodeToString(digest512[:]),
+						"sha256": hex.EncodeToString(digest256[:]),
+					},
 				},
 			},
 			PredicateType: PredicateTypeV1,
@@ -302,7 +308,7 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 		return json.Marshal(stmt)
 	}
 
-	payloadBytes, err := buildStatement(true, "ed25519_locksmith")
+	payloadBytes, err := buildStatement(true, "mldsa87_locksmith")
 	if err != nil {
 		return "", "", fmt.Errorf("marshal BLPR-v1 statement: %w", err)
 	}
