@@ -35,11 +35,11 @@ type CanaryDescriptor struct {
 	SessionID   string     `json:"session_id"`
 	CanaryID    string     `json:"canary_id"`
 	Kind        CanaryKind `json:"kind"`
-	Prefix      string     `json:"prefix"`                  // e.g. "AKIATRIP"
-	ValueSHA512 string     `json:"value_sha512"`            // SHA-512 of secret value for zero-plaintext logging
-	ValueSHA256 string     `json:"value_sha256,omitempty"`  // Dual SHA-256 interop digest for legacy canary consumers
-	Token       string     `json:"token"`        // exact canary token for in-memory matching
-	PlantedRel  string     `json:"planted_rel"`  // relative path inside HomeDir
+	Prefix      string     `json:"prefix"`                 // e.g. "AKIATRIP"
+	ValueSHA512 string     `json:"value_sha512"`           // SHA-512 of secret value for zero-plaintext logging
+	ValueSHA256 string     `json:"value_sha256,omitempty"` // Dual SHA-256 interop digest for legacy canary consumers
+	Token       string     `json:"token"`                  // exact canary token for in-memory matching
+	PlantedRel  string     `json:"planted_rel"`            // relative path inside HomeDir
 	CreatedAt   int64      `json:"created_at"`
 }
 

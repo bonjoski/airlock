@@ -540,6 +540,11 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 	}{
 		{"relative-socket", Options{WorkspaceRoot: wsDir, AllowedUnixSockets: []string{"rel/app.sock"}}},
 		{"relative-cache", Options{WorkspaceRoot: wsDir, CacheDir: "rel/cache"}},
+		{"traversal-read", Options{WorkspaceRoot: wsDir, ExtraAllowRead: []string{"../wsB"}}},
+		{"traversal-write", Options{WorkspaceRoot: wsDir, ExtraAllowWrite: []string{"../wsB"}}},
+		{"tilde-traversal-write", Options{WorkspaceRoot: wsDir, ExtraAllowWrite: []string{"~/../otheruser/data"}}},
+		{"tilde-traversal-socket", Options{WorkspaceRoot: wsDir, AllowedUnixSockets: []string{"~/../otheruser/app.sock"}}},
+		{"tilde-traversal-cache", Options{WorkspaceRoot: wsDir, CacheDir: "~/../otheruser/cache"}},
 	} {
 		eng := &LinuxEngine{opts: tc.opts, bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager()}
 		if _, err := eng.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {

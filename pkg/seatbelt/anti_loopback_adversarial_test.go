@@ -270,6 +270,7 @@ func TestSeatbelt_ExtraAllowAndParameterizedHomeHardening(t *testing.T) {
 		"~/Library/LaunchAgents",
 		"~/Library",
 		"~/.config",
+		"~/../otheruser/data",
 		"/var/run",
 		"/etc/hosts",
 		"relative/escape",

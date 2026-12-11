@@ -4,7 +4,7 @@
   "epvp_version": "1.0",
   "tool": "airlock",
   "display_name": "Airlock Tier-1 Kernel Sandbox",
-  "version": "0.13.5",
+  "version": "0.13.6",
   "description": "Sub-15ms zero-trust workstation sandbox for AI coding agents using Apple Seatbelt, Landlock LSM, and seccomp.",
   "category": "isolation_runtime",
   "documentation_url": "https://github.com/bonjoski/airlock/blob/main/README.md",

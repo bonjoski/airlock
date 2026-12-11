@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bonjoski/airlock/pkg/cache"
+	"github.com/bonjoski/airlock/pkg/config"
 	"github.com/bonjoski/airlock/pkg/env"
 	"github.com/bonjoski/airlock/pkg/profile"
 	"github.com/bonjoski/airlock/pkg/proxy"
@@ -219,9 +220,16 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		antiLoopback = true
 	}
 
-	extraAllowRead := append([]string(nil), m.opts.ExtraAllowRead...)
+	extraAllowRead, err := config.ResolveWorkspaceRelativePaths(m.opts.WorkspaceRoot, m.opts.ExtraAllowRead)
+	if err != nil {
+		return 1, fmt.Errorf("sandbox: failed to resolve extra read paths: %w", err)
+	}
 	if m.opts.CacheDir != "" {
 		extraAllowRead = append(extraAllowRead, m.opts.CacheDir)
+	}
+	extraAllowWrite, err := config.ResolveWorkspaceRelativePaths(m.opts.WorkspaceRoot, m.opts.ExtraAllowWrite)
+	if err != nil {
+		return 1, fmt.Errorf("sandbox: failed to resolve extra write paths: %w", err)
 	}
 
 	seatbeltParams := seatbelt.Params{
@@ -237,7 +245,7 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		AllowedUnixSockets:   m.opts.AllowedUnixSockets,
 		AllowedLoopbackPorts: m.opts.AllowedLoopbackPorts,
 		ExtraAllowRead:       extraAllowRead,
-		ExtraAllowWrite:      m.opts.ExtraAllowWrite,
+		ExtraAllowWrite:      extraAllowWrite,
 		ExtraDenyRead:        m.opts.ExtraDenyRead,
 		ExtraDenyWrite:       m.opts.ExtraDenyWrite,
 		AllowNetwork:         m.opts.AllowNetwork,

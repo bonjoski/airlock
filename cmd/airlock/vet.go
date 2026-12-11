@@ -350,6 +350,15 @@ func loadOrCompileProfile(workspaceRoot, sbplPath, profileName string, cfg *conf
 		proxyPort = 0
 	}
 
+	extraAllowRead, err := config.ResolveWorkspaceRelativePaths(workspaceRoot, cfg.Filesystem.AllowRead)
+	if err != nil {
+		return "", err
+	}
+	extraAllowWrite, err := config.ResolveWorkspaceRelativePaths(workspaceRoot, cfg.Filesystem.AllowWrite)
+	if err != nil {
+		return "", err
+	}
+
 	params := seatbelt.Params{
 		Profile:              profileName,
 		UserHome:             homeDir,
@@ -361,8 +370,8 @@ func loadOrCompileProfile(workspaceRoot, sbplPath, profileName string, cfg *conf
 		AntiLoopback:         cfg != nil && cfg.Network.AntiLoopback,
 		AllowedUnixSockets:   cfg.Network.AllowedUnixSockets,
 		AllowedLoopbackPorts: cfg.Network.AllowedLoopbackPorts,
-		ExtraAllowRead:       cfg.Filesystem.AllowRead,
-		ExtraAllowWrite:      cfg.Filesystem.AllowWrite,
+		ExtraAllowRead:       extraAllowRead,
+		ExtraAllowWrite:      extraAllowWrite,
 		ExtraDenyRead:        cfg.Filesystem.DenyRead,
 		ExtraDenyWrite:       cfg.Filesystem.DenyWrite,
 	}

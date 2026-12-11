@@ -198,3 +198,66 @@ func TestConfig_GenerateTemplate(t *testing.T) {
 		}
 	}
 }
+
+func TestConfig_ResolveWorkspaceRelativePaths(t *testing.T) {
+	ws := "/tmp/demo-workspace"
+
+	got, err := ResolveWorkspaceRelativePaths(ws, []string{".", "bin", "dist/out", "/opt/tools", "~/cache", "  "})
+	if err != nil {
+		t.Fatalf("unexpected error for valid workspace-relative paths: %v", err)
+	}
+	want := []string{
+		filepath.Clean(ws),
+		filepath.Join(ws, "bin"),
+		filepath.Join(ws, "dist", "out"),
+		"/opt/tools",
+		"~/cache",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d paths (%v), want %d (%v)", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("path[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+
+	// Adversarial traversal and escape cases must fail closed.
+	for _, bad := range []string{
+		"..",
+		"../secret",
+		"bin/../../.ssh",
+		"~/../otheruser/data",
+		`~/foo\bar`,
+		`bin\..\secret`,
+		`sub\dir`,
+	} {
+		if _, err := ResolveWorkspaceRelativePaths(ws, []string{bad}); err == nil {
+			t.Errorf("FAIL-OPEN: ResolveWorkspaceRelativePaths accepted traversal/backslash path %q", bad)
+		}
+	}
+
+	// Symlink inside workspace pointing outside workspace must fail closed.
+	realTmp := t.TempDir()
+	wsDir := filepath.Join(realTmp, "ws")
+	outsideDir := filepath.Join(realTmp, "outside")
+	if err := os.MkdirAll(wsDir, 0755); err != nil {
+		t.Fatalf("mkdir ws: %v", err)
+	}
+	if err := os.MkdirAll(outsideDir, 0755); err != nil {
+		t.Fatalf("mkdir outside: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(wsDir, "escape")); err == nil {
+		if _, err := ResolveWorkspaceRelativePaths(wsDir, []string{"escape/sub"}); err == nil {
+			t.Errorf("FAIL-OPEN: ResolveWorkspaceRelativePaths accepted symlink escaping workspace root")
+		}
+	}
+
+	// Empty or relative workspaceRoot must reject relative paths fail-closed.
+	if _, err := ResolveWorkspaceRelativePaths("", []string{"bin"}); err == nil {
+		t.Errorf("FAIL-OPEN: ResolveWorkspaceRelativePaths accepted relative path with empty workspaceRoot")
+	}
+	if _, err := ResolveWorkspaceRelativePaths("relative/ws", []string{"bin"}); err == nil {
+		t.Errorf("FAIL-OPEN: ResolveWorkspaceRelativePaths accepted relative path with relative workspaceRoot")
+	}
+}
