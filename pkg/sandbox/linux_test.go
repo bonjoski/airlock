@@ -274,9 +274,14 @@ func TestLinuxEngine_BuildBwrapArgs_DevAgent(t *testing.T) {
 		t.Errorf("dev-agent without AllowDirectNet must unshare network: %s", argsStr)
 	}
 
-	// Verify AllowDirectNet allows network namespace sharing
+	// Verify AllowDirectNet allows network namespace sharing (fresh scratch per call avoids Windows 0000 chmod re-stat incompatibility)
+	scDirect, err := scratch.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("Failed to create scratch for AllowDirectNet: %v", err)
+	}
+	defer scDirect.Cleanup()
 	eng.opts.AllowDirectNet = true
-	directArgs, err := eng.BuildBwrapArgs(sc, seccompFile, mockHome)
+	directArgs, err := eng.BuildBwrapArgs(scDirect, seccompFile, mockHome)
 	if err != nil {
 		t.Fatalf("BuildBwrapArgs with AllowDirectNet failed: %v", err)
 	}
@@ -286,8 +291,13 @@ func TestLinuxEngine_BuildBwrapArgs_DevAgent(t *testing.T) {
 	}
 
 	// Verify Airgap overrides AllowDirectNet
+	scAirgap, err := scratch.New(t.TempDir())
+	if err != nil {
+		t.Fatalf("Failed to create scratch for Airgap: %v", err)
+	}
+	defer scAirgap.Cleanup()
 	eng.opts.Airgap = true
-	airgapArgs, err := eng.BuildBwrapArgs(sc, seccompFile, mockHome)
+	airgapArgs, err := eng.BuildBwrapArgs(scAirgap, seccompFile, mockHome)
 	if err != nil {
 		t.Fatalf("BuildBwrapArgs with Airgap failed: %v", err)
 	}
@@ -408,11 +418,6 @@ func TestLinuxEngine_BuildBwrapArgs_WebWorker(t *testing.T) {
 
 func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing.T) {
 	tempDir := t.TempDir()
-	sc, err := scratch.New(tempDir)
-	if err != nil {
-		t.Fatalf("failed to initialize scratch manager: %v", err)
-	}
-	defer sc.Cleanup()
 
 	filter := seccomp.NewFilter()
 	seccompFile, err := filter.CreateFilterFile("amd64")
@@ -424,11 +429,22 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 		_ = os.Remove(seccompFile.Name())
 	}()
 
+	newSC := func() scratch.Manager {
+		t.Helper()
+		s, err := scratch.New(t.TempDir())
+		if err != nil {
+			t.Fatalf("failed to initialize scratch manager: %v", err)
+		}
+		t.Cleanup(func() { _ = s.Cleanup() })
+		return s
+	}
+
 	mockHome := filepath.Join(tempDir, "home")
 	_ = os.MkdirAll(filepath.Join(mockHome, ".ssh"), 0700)
 	_ = os.MkdirAll(filepath.Join(mockHome, ".cursor"), 0700)
 
 	for _, prof := range []string{"mcp", "mcp-gateway", "untrusted-agent", "dev-agent"} {
+		sc := newSC()
 		eng := &LinuxEngine{
 			opts: Options{
 				WorkspaceRoot: filepath.Join(tempDir, "workspace"),
@@ -491,7 +507,7 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 			seccomp:   filter,
 			cacheMgr:  cache.NewManager(),
 		}
-		if _, err := eng.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+		if _, err := eng.BuildBwrapArgs(newSC(), seccompFile, mockHome); err == nil {
 			t.Errorf("FAIL-OPEN: LinuxEngine.BuildBwrapArgs accepted forbidden unix socket %q", badSock)
 		}
 	}
@@ -500,14 +516,14 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 			opts:      Options{WorkspaceRoot: filepath.Join(tempDir, "workspace"), ExtraAllowRead: []string{badExtra}},
 			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
 		}
-		if _, err := engR.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+		if _, err := engR.BuildBwrapArgs(newSC(), seccompFile, mockHome); err == nil {
 			t.Errorf("FAIL-OPEN: LinuxEngine.BuildBwrapArgs accepted forbidden ExtraAllowRead %q", badExtra)
 		}
 		engW := &LinuxEngine{
 			opts:      Options{WorkspaceRoot: filepath.Join(tempDir, "workspace"), ExtraAllowWrite: []string{badExtra}},
 			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
 		}
-		if _, err := engW.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+		if _, err := engW.BuildBwrapArgs(newSC(), seccompFile, mockHome); err == nil {
 			t.Errorf("FAIL-OPEN: LinuxEngine.BuildBwrapArgs accepted forbidden ExtraAllowWrite %q", badExtra)
 		}
 	}
@@ -528,7 +544,7 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 			opts:      Options{WorkspaceRoot: wsDir, ExtraAllowRead: []string{filepath.Join(symParent, "future_key")}},
 			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
 		}
-		if _, err := engSym.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+		if _, err := engSym.BuildBwrapArgs(newSC(), seccompFile, mockHome); err == nil {
 			t.Errorf("FAIL-OPEN: symlinked parent + nonexistent leaf into ~/.ssh bypassed validateExtraPath")
 		}
 	}
@@ -542,7 +558,7 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 		{"relative-cache", Options{WorkspaceRoot: wsDir, CacheDir: "rel/cache"}},
 	} {
 		eng := &LinuxEngine{opts: tc.opts, bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager()}
-		if _, err := eng.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+		if _, err := eng.BuildBwrapArgs(newSC(), seccompFile, mockHome); err == nil {
 			t.Errorf("FAIL-OPEN: %s accepted relative path", tc.name)
 		}
 	}
@@ -563,7 +579,7 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 			opts:      Options{WorkspaceRoot: symWS, ExtraAllowRead: []string{symWS, realWS}, ExtraAllowWrite: []string{wsAlias, realWS}, CacheDir: symWS},
 			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
 		}
-		gotArgs, err := engWS.BuildBwrapArgs(sc, seccompFile, mockHome)
+		gotArgs, err := engWS.BuildBwrapArgs(newSC(), seccompFile, mockHome)
 		if err != nil {
 			t.Errorf("unexpected error for symlinked WorkspaceRoot == ExtraAllowRead/CacheDir: %v", err)
 		}
@@ -579,8 +595,30 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 			opts:      Options{WorkspaceRoot: symWS, AllowedUnixSockets: []string{symGit}},
 			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
 		}
-		if _, err := engSockGit.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+		if _, err := engSockGit.BuildBwrapArgs(newSC(), seccompFile, mockHome); err == nil {
 			t.Errorf("FAIL-OPEN: AllowedUnixSockets accepted symlink into WorkspaceRoot/.git")
+		}
+	}
+
+	// Preserve coverage of os.IsExist idempotency and fail-closed 0000/non-symlink mask checks on POSIX hosts.
+	if runtime.GOOS != "windows" {
+		scReuse := newSC()
+		engReuse := &LinuxEngine{
+			opts:      Options{WorkspaceRoot: wsDir, Profile: "dev-agent"},
+			bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager(),
+		}
+		if _, err := engReuse.BuildBwrapArgs(scReuse, seccompFile, mockHome); err != nil {
+			t.Fatalf("first BuildBwrapArgs failed: %v", err)
+		}
+		if _, err := engReuse.BuildBwrapArgs(scReuse, seccompFile, mockHome); err != nil {
+			t.Fatalf("second idempotent BuildBwrapArgs on same scratch failed: %v", err)
+		}
+		maskPath := filepath.Join(scReuse.Root(), ".airlock_secret_mask")
+		if err := os.Chmod(maskPath, 0644); err != nil {
+			t.Fatalf("chmod mask failed: %v", err)
+		}
+		if _, err := engReuse.BuildBwrapArgs(scReuse, seccompFile, mockHome); err == nil {
+			t.Errorf("FAIL-OPEN: BuildBwrapArgs accepted permissive 0644 mask file")
 		}
 	}
 }

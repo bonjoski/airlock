@@ -3,6 +3,7 @@
 package profile
 
 import (
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -28,7 +29,7 @@ func GenerateMCPGatewaySeatbelt(p seatbelt.Params) (string, error) {
 	if p.UserHome != "" {
 		for _, deny := range MCPGatewayDefaultDenyPaths {
 			if strings.HasPrefix(deny, "~/") {
-				p.ExtraDenyRead = append(p.ExtraDenyRead, filepath.Join(p.UserHome, deny[2:]))
+				p.ExtraDenyRead = append(p.ExtraDenyRead, path.Join(filepath.ToSlash(p.UserHome), deny[2:]))
 			} else {
 				p.ExtraDenyRead = append(p.ExtraDenyRead, deny)
 			}
