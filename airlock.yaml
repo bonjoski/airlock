@@ -28,13 +28,9 @@ env:
     - "TMPDIR"
 
 filesystem:
-  allow_read:
-    - "."
-  allow_write:
-    - "bin"
-    - "dist"
-    - "coverage.out"
-    - "coverage.html"
+  # Workspace root is automatically read/write; list only extra absolute or ~/ paths outside workspace.
+  allow_read: []
+  allow_write: []
 
 vetting:
   enable: true
