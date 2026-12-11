@@ -339,7 +339,7 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		}
 	} else if os.IsExist(openErr) {
 		fi, statErr := os.Lstat(unreadableMask)
-		if statErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || fi.Mode().Perm() != 0 {
+		if statErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0) {
 			return nil, fmt.Errorf("sandbox: unreadable file mask path is not a 0000 regular file")
 		}
 	} else {
@@ -348,10 +348,21 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 
 	// Whitelisted Unix Domain Sockets (RW --bind-try; mounted AFTER base /tmp and system dirs,
 	// validated with isWrite=true so untrusted-agent /etc/* writes are blocked fail-closed)
+	hasPathTraversal := func(raw string) bool {
+		for _, seg := range strings.Split(strings.ReplaceAll(raw, "\\", "/"), "/") {
+			if seg == ".." {
+				return true
+			}
+		}
+		return false
+	}
 	for _, sock := range l.opts.AllowedUnixSockets {
 		cleanedSock := strings.TrimSpace(sock)
 		if cleanedSock == "" {
 			continue
+		}
+		if hasPathTraversal(cleanedSock) {
+			return nil, fmt.Errorf("sandbox: unix socket path traversal %q rejected fail-closed", sock)
 		}
 		if strings.HasPrefix(cleanedSock, "~/") && userHome != "" {
 			cleanedSock = filepath.Join(userHome, cleanedSock[2:])
@@ -398,16 +409,18 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		return false
 	}
 
-	// Extra allowed read paths (fail-closed against forbidden credentials, sockets, and ancestors)
-	for _, p := range l.opts.ExtraAllowRead {
+	// Extra allowed read paths (fail-closed against traversal, symlink escapes, forbidden credentials, sockets, and ancestors)
+	resolvedAllowRead, err := config.ResolveWorkspaceRelativePaths(l.opts.WorkspaceRoot, l.opts.ExtraAllowRead)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: invalid extra read paths: %w", err)
+	}
+	for _, p := range resolvedAllowRead {
 		cleaned := strings.TrimSpace(p)
 		if cleaned == "" {
 			continue
 		}
 		if strings.HasPrefix(cleaned, "~/") && userHome != "" {
 			cleaned = filepath.Join(userHome, cleaned[2:])
-		} else if !filepath.IsAbs(cleaned) {
-			cleaned = filepath.Join(l.opts.WorkspaceRoot, cleaned)
 		}
 		if err := validateExtraPath(p, cleaned, false, false); err != nil {
 			return nil, err
@@ -421,6 +434,9 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 
 	// Mount CacheDir if provided (trimmed, ~-expanded, and validated fail-closed matching macOS engine)
 	if cacheDir := strings.TrimSpace(l.opts.CacheDir); cacheDir != "" {
+		if hasPathTraversal(cacheDir) {
+			return nil, fmt.Errorf("sandbox: cache dir path traversal %q rejected fail-closed", l.opts.CacheDir)
+		}
 		if strings.HasPrefix(cacheDir, "~/") && userHome != "" {
 			cacheDir = filepath.Join(userHome, cacheDir[2:])
 		}
@@ -433,16 +449,18 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		}
 	}
 
-	// Extra allowed write paths (fail-closed against forbidden credentials, sockets, and ancestors)
-	for _, p := range l.opts.ExtraAllowWrite {
+	// Extra allowed write paths (fail-closed against traversal, symlink escapes, forbidden credentials, sockets, and ancestors)
+	resolvedAllowWrite, err := config.ResolveWorkspaceRelativePaths(l.opts.WorkspaceRoot, l.opts.ExtraAllowWrite)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: invalid extra write paths: %w", err)
+	}
+	for _, p := range resolvedAllowWrite {
 		cleaned := strings.TrimSpace(p)
 		if cleaned == "" {
 			continue
 		}
 		if strings.HasPrefix(cleaned, "~/") && userHome != "" {
 			cleaned = filepath.Join(userHome, cleaned[2:])
-		} else if !filepath.IsAbs(cleaned) {
-			cleaned = filepath.Join(l.opts.WorkspaceRoot, cleaned)
 		}
 		if err := validateExtraPath(p, cleaned, false, true); err != nil {
 			return nil, err
@@ -484,8 +502,11 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 			return nil, fmt.Errorf("sandbox: failed to create unreadable dir mask: %w", err)
 		}
 		fi, statErr := os.Lstat(unreadableDirMask)
-		if statErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || fi.Mode().Perm() != 0 {
-			return nil, fmt.Errorf("sandbox: unreadable dir mask path is not a 0000 directory: %w", statErr)
+		if statErr != nil {
+			return nil, fmt.Errorf("sandbox: unreadable dir mask path failed lstat: %w", statErr)
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0) {
+			return nil, fmt.Errorf("sandbox: unreadable dir mask path is not a 0000 directory")
 		}
 	} else if err := os.Chmod(unreadableDirMask, 0000); err != nil {
 		return nil, fmt.Errorf("sandbox: failed to enforce 0000 permissions on unreadable dir mask: %w", err)

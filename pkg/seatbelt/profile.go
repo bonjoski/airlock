@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"text/template"
 
@@ -493,6 +494,15 @@ func SandboxExecArgs(workspaceRoot, scratchDir, profile string, cmdArgs []string
 	return SandboxExecArgsWithHome("", workspaceRoot, scratchDir, profile, cmdArgs)
 }
 
+// isSeatbeltAbs reports whether p is an absolute POSIX path for macOS Seatbelt SBPL profiles,
+// or an absolute OS path when synthesizing dry-run/vet profiles on Windows.
+func isSeatbeltAbs(p string) bool {
+	if path.IsAbs(p) {
+		return true
+	}
+	return runtime.GOOS == "windows" && filepath.IsAbs(p)
+}
+
 // SandboxExecArgsWithHome constructs parameterized sandbox-exec CLI arguments including optional
 // -D HOME=... binding for PolinRider / InfoStealer credential and IDE denials (AIR-01 / RFC-2026-11-27-67).
 func SandboxExecArgsWithHome(userHome, workspaceRoot, scratchDir, profile string, cmdArgs []string) ([]string, error) {
@@ -500,13 +510,17 @@ func SandboxExecArgsWithHome(userHome, workspaceRoot, scratchDir, profile string
 		if _, err := ValidateParamValue(userHome); err != nil {
 			return nil, err
 		}
-		if !filepath.IsAbs(userHome) {
+		if !isSeatbeltAbs(userHome) {
 			return nil, fmt.Errorf("seatbelt: HOME parameter must be an absolute path")
 		}
-		if resolved, err := filepath.EvalSymlinks(userHome); err == nil && resolved != "" {
-			userHome = resolved
+		if runtime.GOOS == "windows" {
+			userHome = path.Clean(filepath.ToSlash(userHome))
+		} else {
+			if resolved, err := filepath.EvalSymlinks(userHome); err == nil && resolved != "" {
+				userHome = resolved
+			}
+			userHome = filepath.Clean(userHome)
 		}
-		userHome = filepath.Clean(userHome)
 		if userHome != "/" {
 			userHome = strings.TrimRight(userHome, "/")
 		}
@@ -520,11 +534,13 @@ func SandboxExecArgsWithHome(userHome, workspaceRoot, scratchDir, profile string
 	if _, err := ValidateParamValue(scratchDir); err != nil {
 		return nil, err
 	}
-	if resolved, err := filepath.EvalSymlinks(workspaceRoot); err == nil && resolved != "" {
-		workspaceRoot = resolved
-	}
-	if resolved, err := filepath.EvalSymlinks(scratchDir); err == nil && resolved != "" {
-		scratchDir = resolved
+	if runtime.GOOS != "windows" {
+		if resolved, err := filepath.EvalSymlinks(workspaceRoot); err == nil && resolved != "" {
+			workspaceRoot = resolved
+		}
+		if resolved, err := filepath.EvalSymlinks(scratchDir); err == nil && resolved != "" {
+			scratchDir = resolved
+		}
 	}
 	if _, err := ValidateParamValue(workspaceRoot); err != nil {
 		return nil, err
@@ -566,6 +582,9 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 	resolveBestEffort := func(target string) string {
 		if target == "" {
 			return target
+		}
+		if runtime.GOOS == "windows" {
+			return path.Clean(filepath.ToSlash(target))
 		}
 		cleaned := filepath.Clean(target)
 		if r, err := filepath.EvalSymlinks(cleaned); err == nil && r != "" {
@@ -612,6 +631,14 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 				continue
 			}
 			if strings.HasPrefix(cleaned, "~/") {
+				if strings.Contains(cleaned, "\\") {
+					return nil, fmt.Errorf("seatbelt: tilde path %q contains disallowed backslash separator", raw)
+				}
+				for _, seg := range strings.Split(cleaned[2:], "/") {
+					if seg == ".." {
+						return nil, fmt.Errorf("seatbelt: tilde path traversal %q rejected fail-closed", raw)
+					}
+				}
 				cleaned = path.Join(filepath.ToSlash(rawUserHome), cleaned[2:])
 			}
 			out = append(out, cleaned)
@@ -698,7 +725,7 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 	resolvedScratch := resolveBestEffort(p.ScratchDir)
 
 	checkAllowedSocket := func(sock string) error {
-		if !filepath.IsAbs(sock) {
+		if !isSeatbeltAbs(sock) {
 			return fmt.Errorf("seatbelt: relative unix socket path %q rejected fail-closed", sock)
 		}
 		candidates := []string{sock}
@@ -749,7 +776,7 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		}
 	}
 	checkExtraAllow := func(raw string, isWrite bool) error {
-		if !filepath.IsAbs(raw) {
+		if !isSeatbeltAbs(raw) {
 			return fmt.Errorf("seatbelt: relative extra allow path %q rejected fail-closed", raw)
 		}
 		candidates := []string{raw}

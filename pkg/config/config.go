@@ -366,6 +366,98 @@ func IsForbiddenPath(p string) bool {
 	return isForbiddenPath(p)
 }
 
+// ResolveWorkspaceRelativePaths resolves safe workspace-relative paths (e.g., ".", "bin", "dist")
+// against workspaceRoot while passing absolute and "~/" paths through unchanged.
+// Relative traversal segments (".."), backslashes, or lexical/symlink escapes outside workspaceRoot
+// are rejected fail-closed.
+func ResolveWorkspaceRelativePaths(workspaceRoot string, paths []string) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	resolveBestEffort := func(target string) string {
+		if target == "" {
+			return target
+		}
+		cleaned := filepath.Clean(target)
+		if r, err := filepath.EvalSymlinks(cleaned); err == nil && r != "" {
+			return r
+		}
+		cur := cleaned
+		var tail []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				return cleaned
+			}
+			tail = append([]string{filepath.Base(cur)}, tail...)
+			cur = parent
+			if r, err := filepath.EvalSymlinks(cur); err == nil && r != "" {
+				parts := append([]string{r}, tail...)
+				return filepath.Join(parts...)
+			}
+		}
+	}
+
+	var absWS, resolvedWS string
+	if workspaceRoot != "" {
+		if path.IsAbs(workspaceRoot) || filepath.IsAbs(workspaceRoot) {
+			absWS = filepath.Clean(workspaceRoot)
+			resolvedWS = resolveBestEffort(absWS)
+		}
+	}
+
+	hasTraversal := func(p string) bool {
+		for _, seg := range strings.Split(strings.ReplaceAll(p, "\\", "/"), "/") {
+			if seg == ".." {
+				return true
+			}
+		}
+		return false
+	}
+
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		cleaned := strings.TrimSpace(raw)
+		if cleaned == "" {
+			continue
+		}
+		if hasTraversal(cleaned) {
+			return nil, fmt.Errorf("config: path traversal %q rejected fail-closed", raw)
+		}
+		if strings.HasPrefix(cleaned, "~/") {
+			if strings.Contains(cleaned, "\\") {
+				return nil, fmt.Errorf("config: tilde path %q contains disallowed backslash separator", raw)
+			}
+			out = append(out, cleaned)
+			continue
+		}
+		if path.IsAbs(cleaned) || filepath.IsAbs(cleaned) {
+			out = append(out, cleaned)
+			continue
+		}
+		if absWS == "" {
+			return nil, fmt.Errorf("config: relative path %q requires an absolute workspace root", raw)
+		}
+		if strings.Contains(cleaned, "\\") {
+			return nil, fmt.Errorf("config: relative path %q contains disallowed backslash separator", raw)
+		}
+		joined := filepath.Clean(filepath.Join(absWS, cleaned))
+		rel, err := filepath.Rel(absWS, joined)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("config: relative path %q escapes workspace root fail-closed", raw)
+		}
+		if resolvedWS != "" {
+			resolvedJoined := resolveBestEffort(joined)
+			symRel, symErr := filepath.Rel(resolvedWS, resolvedJoined)
+			if symErr != nil || symRel == ".." || strings.HasPrefix(symRel, ".."+string(filepath.Separator)) {
+				return nil, fmt.Errorf("config: relative path %q resolves via symlink outside workspace root fail-closed", raw)
+			}
+		}
+		out = append(out, joined)
+	}
+	return out, nil
+}
+
 var forbiddenHomeAncestorRe = regexp.MustCompile(`^(/system/volumes/data)?/(users|home)/[^/]+(/(\.config|\.cargo|\.gem|library|library/application support))?$`)
 
 func isForbiddenPath(p string) bool {

@@ -113,6 +113,15 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 		}
 	}
 
+	resolvedAllowRead, err := config.ResolveWorkspaceRelativePaths(wsRoot, opts.ExtraAllowRead)
+	if err != nil {
+		return nil, fmt.Errorf("dry-run: invalid extra read paths: %w", err)
+	}
+	resolvedAllowWrite, err := config.ResolveWorkspaceRelativePaths(wsRoot, opts.ExtraAllowWrite)
+	if err != nil {
+		return nil, fmt.Errorf("dry-run: invalid extra write paths: %w", err)
+	}
+
 	sbParams := seatbelt.Params{
 		Profile:              opts.Profile,
 		UserHome:             homeDir,
@@ -125,8 +134,8 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 		AntiLoopback:         antiLoopback,
 		AllowedUnixSockets:   opts.AllowedUnixSockets,
 		AllowedLoopbackPorts: opts.AllowedLoopbackPorts,
-		ExtraAllowRead:       opts.ExtraAllowRead,
-		ExtraAllowWrite:      opts.ExtraAllowWrite,
+		ExtraAllowRead:       resolvedAllowRead,
+		ExtraAllowWrite:      resolvedAllowWrite,
 		ExtraDenyRead:        opts.ExtraDenyRead,
 		ExtraDenyWrite:       opts.ExtraDenyWrite,
 		AllowNetwork:         opts.AllowNetwork,
@@ -143,7 +152,10 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 
 	if runtime.GOOS == "linux" {
 		compiledFormat = "landlock+bwrap"
-		compiledPolicy = renderLandlockDryRunSummary(wsRoot, syntheticScratch, homeDir, opts, uaCfg, isUntrusted)
+		resolvedOpts := opts
+		resolvedOpts.ExtraAllowRead = resolvedAllowRead
+		resolvedOpts.ExtraAllowWrite = resolvedAllowWrite
+		compiledPolicy = renderLandlockDryRunSummary(wsRoot, syntheticScratch, homeDir, resolvedOpts, uaCfg, isUntrusted)
 	} else {
 		compiledFormat = "sbpl"
 		var genErr error
@@ -188,10 +200,10 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 		}
 	}
 
-	for _, p := range opts.ExtraAllowRead {
+	for _, p := range resolvedAllowRead {
 		mounts = append(mounts, DryRunMount{Path: p, Mode: "ro", Source: "config"})
 	}
-	for _, p := range opts.ExtraAllowWrite {
+	for _, p := range resolvedAllowWrite {
 		mounts = append(mounts, DryRunMount{Path: p, Mode: "rw", Source: "config"})
 	}
 	for _, p := range []string{"~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.locksmith", "~/.config/gh", "~/Library/Keychains", "/var/run/docker.sock"} {
