@@ -337,10 +337,10 @@ func buildPostureSummary(opts Options, nested bool, shimResults []CheckResult) *
 	}
 
 	return &PostureSummary{
-		KernelBackend:          backend,
-		NestedSandbox:          nested,
-		HomeMode:               homeMode,
-		StrictHomeActive:       strictHome,
+		KernelBackend:    backend,
+		NestedSandbox:    nested,
+		HomeMode:         homeMode,
+		StrictHomeActive: strictHome,
 		ProtectedPaths: []string{
 			"~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.locksmith",
 			"~/.config/gh", "~/.config/gcloud", "Keychains & browser stores",
