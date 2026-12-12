@@ -280,7 +280,7 @@ func TestDoctor_CheckToolchainShims(t *testing.T) {
 
 	sep := string(os.PathListSeparator)
 
-	// Case 1: Shim dir not in PATH
+	// Case 1: Clean slate (0 installed shims) and shim dir not in PATH -> SKIPPED (no false warning)
 	opts1 := Options{
 		HomeDir: tempDir,
 		ShimDir: shimDir,
@@ -299,8 +299,31 @@ func TestDoctor_CheckToolchainShims(t *testing.T) {
 			break
 		}
 	}
-	if pathCheck1 == nil || pathCheck1.Status != StatusWarn {
-		t.Errorf("Expected StatusWarn when shim dir not in PATH, got %+v", pathCheck1)
+	if pathCheck1 == nil || pathCheck1.Status != StatusSkipped {
+		t.Errorf("Expected StatusSkipped when 0 shims installed and shim dir not in PATH, got %+v", pathCheck1)
+	}
+
+	// Case 1b: Active shim installed in shimDir, but shimDir not in PATH -> WARN
+	if err := os.MkdirAll(shimDir, 0755); err != nil {
+		t.Fatalf("failed to create shimDir: %v", err)
+	}
+	fakeShim := filepath.Join(shimDir, "npm")
+	if err := os.WriteFile(fakeShim, []byte("#!/bin/sh\n# Airlock Transparent Toolchain Shim\nexec airlock \"$@\"\n"), 0755); err != nil {
+		t.Fatalf("failed to write fake shim: %v", err)
+	}
+	res1b := CheckToolchainShims(ctx, opts1)
+	var pathCheck1b *CheckResult
+	for _, r := range res1b {
+		if r.ID == "shims-path-configured" {
+			pathCheck1b = &r
+			break
+		}
+	}
+	if pathCheck1b == nil || pathCheck1b.Status != StatusWarn {
+		t.Errorf("Expected StatusWarn when active shim installed and shim dir not in PATH, got %+v", pathCheck1b)
+	}
+	if pathCheck1b != nil && pathCheck1b.FixCommand == "" {
+		t.Errorf("Expected non-empty FixCommand on shims-path-configured WARN")
 	}
 
 	// Case 2: Shim dir in PATH

@@ -34,6 +34,13 @@ const (
 	StatusFail     Status = "FAIL"
 )
 
+// PostureStatus values represent the tri-state workstation confinement verdict.
+const (
+	PostureVerified        = "verified"
+	PostureConfinedPartial = "confined_partial"
+	PostureDegraded        = "degraded"
+)
+
 // CheckResult represents the outcome of an individual diagnostic check.
 type CheckResult struct {
 	ID             string `json:"id"`
@@ -43,18 +50,23 @@ type CheckResult struct {
 	Details        string `json:"details,omitempty"`
 	WhyDetails     string `json:"why_details,omitempty"`
 	Recommendation string `json:"recommendation,omitempty"`
+	FixCommand     string `json:"fix_command,omitempty"`
 }
 
 // PostureSummary summarizes the active workstation confinement posture (Protected vs. Unprotected $HOME).
 type PostureSummary struct {
-	KernelBackend     string   `json:"kernel_backend"`
-	NestedSandbox     bool     `json:"nested_sandbox"`
-	HomeMode          string   `json:"home_mode"`
-	StrictHomeActive  bool     `json:"strict_home_active"`
-	ProtectedPaths    []string `json:"protected_paths"`
-	UnprotectedNotice string   `json:"unprotected_notice"`
-	ActiveShims       []string `json:"active_shims"`
-	ShimsInPath       bool     `json:"shims_in_path"`
+	KernelBackend          string   `json:"kernel_backend"`
+	NestedSandbox          bool     `json:"nested_sandbox"`
+	HomeMode               string   `json:"home_mode"`
+	StrictHomeActive       bool     `json:"strict_home_active"`
+	ProtectedPaths         []string `json:"protected_paths"`
+	UnprotectedNotice      string   `json:"unprotected_notice"`
+	ActiveShims            []string `json:"active_shims"`
+	ShimsInPath            bool     `json:"shims_in_path"`
+	DiscoveredConfig       string   `json:"discovered_config,omitempty"`
+	DeprecatedDefaultAlias bool     `json:"deprecated_default_alias,omitempty"`
+	AuditLogBytes          int64    `json:"audit_log_bytes"`
+	ReclaimableScratchDirs int      `json:"reclaimable_scratch_dirs"`
 }
 
 // Report aggregates all diagnostic checks performed across the system.
@@ -63,6 +75,8 @@ type Report struct {
 	Platform       string          `json:"platform"`
 	WorkspaceRoot  string          `json:"workspace_root"`
 	Healthy        bool            `json:"healthy"`
+	PostureStatus  string          `json:"posture_status"`
+	EphemeralHome  bool            `json:"ephemeral_home"`
 	NestedSandbox  bool            `json:"nested_sandbox"`
 	Passed         int             `json:"passed"`
 	Confined       int             `json:"confined"`
@@ -70,6 +84,7 @@ type Report struct {
 	Warnings       int             `json:"warnings"`
 	Failures       int             `json:"failures"`
 	PostureSummary *PostureSummary `json:"posture_summary,omitempty"`
+	SkippedIDs     []string        `json:"skipped_ids,omitempty"`
 	Results        []CheckResult   `json:"results"`
 	FixReport      *FixReport      `json:"fix_report,omitempty"`
 }
@@ -200,8 +215,52 @@ func RunChecks(ctx context.Context, opts Options) (*Report, error) {
 	}
 
 	report.Healthy = (report.Failures == 0)
+	report.EphemeralHome = isEphemeralHome(opts.HomeDir)
+	switch {
+	case !report.Healthy || report.Warnings > 0:
+		report.PostureStatus = PostureDegraded
+	case report.NestedSandbox || report.Confined > 0:
+		report.PostureStatus = PostureConfinedPartial
+	default:
+		report.PostureStatus = PostureVerified
+	}
 
 	return report, nil
+}
+
+// isEphemeralHome reports whether homeDir sits under a temporary or airlock scratch directory
+// (e.g. /tmp, /private/tmp, os.TempDir()), indicating a clean-slate or sandboxed HOME.
+func isEphemeralHome(homeDir string) bool {
+	if strings.TrimSpace(homeDir) == "" {
+		return false
+	}
+	rawClean := filepath.Clean(homeDir)
+	resolvedClean := rawClean
+	if resolved, err := filepath.EvalSymlinks(rawClean); err == nil {
+		resolvedClean = filepath.Clean(resolved)
+	}
+	matchesBase := func(candidate, base string) bool {
+		if base == "" {
+			return false
+		}
+		b := filepath.Clean(base)
+		if candidate == b || strings.HasPrefix(candidate, b+string(filepath.Separator)) {
+			return true
+		}
+		if rb, err := filepath.EvalSymlinks(b); err == nil {
+			rb = filepath.Clean(rb)
+			if candidate == rb || strings.HasPrefix(candidate, rb+string(filepath.Separator)) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, base := range []string{"/tmp", "/private/tmp", os.TempDir()} {
+		if matchesBase(rawClean, base) || matchesBase(resolvedClean, base) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildPostureSummary(opts Options, nested bool, shimResults []CheckResult) *PostureSummary {
@@ -216,10 +275,35 @@ func buildPostureSummary(opts Options, nested bool, shimResults []CheckResult) *
 	}
 
 	strictHome := false
+	discoveredConfig := ""
+	deprecatedDefaultAlias := false
 	if opts.WorkspaceRoot != "" {
-		if _, cfg, err := config.DiscoverConfig(opts.WorkspaceRoot); err == nil && cfg != nil && cfg.Filesystem.StrictHome {
-			strictHome = true
+		if cfgPath, cfg, err := config.DiscoverConfig(opts.WorkspaceRoot); err == nil && cfg != nil {
+			discoveredConfig = cfgPath
+			if cfg.Filesystem.StrictHome {
+				strictHome = true
+			}
+			if strings.EqualFold(strings.TrimSpace(string(cfg.Mode)), config.ProfileDefault) {
+				deprecatedDefaultAlias = true
+			}
 		}
+	}
+
+	var auditLogBytes int64
+	if opts.HomeDir != "" {
+		auditPath := filepath.Join(opts.HomeDir, ".airlock", "audit.log")
+		if info, err := os.Lstat(auditPath); err == nil && info.Mode().IsRegular() {
+			auditLogBytes = info.Size()
+		}
+	}
+
+	reclaimableScratch := 0
+	if rep, err := scratch.ScavengeOrphansDetailed(scratch.ScavengeOptions{
+		BaseDir: opts.ScratchBase,
+		MaxAge:  24 * time.Hour,
+		DryRun:  true,
+	}); err == nil && rep != nil {
+		reclaimableScratch = rep.Removed
 	}
 
 	homeMode := "denylist (default; add --strict-home or --profile strict/untrusted-agent for allowlist)"
@@ -253,18 +337,22 @@ func buildPostureSummary(opts Options, nested bool, shimResults []CheckResult) *
 	}
 
 	return &PostureSummary{
-		KernelBackend:    backend,
-		NestedSandbox:    nested,
-		HomeMode:         homeMode,
-		StrictHomeActive: strictHome,
+		KernelBackend:          backend,
+		NestedSandbox:          nested,
+		HomeMode:               homeMode,
+		StrictHomeActive:       strictHome,
 		ProtectedPaths: []string{
 			"~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.locksmith",
 			"~/.config/gh", "~/.config/gcloud", "Keychains & browser stores",
 			"shell histories/rc", ".env*", ".git/hooks",
 		},
-		UnprotectedNotice: unprotectedNotice,
-		ActiveShims:       activeShims,
-		ShimsInPath:       shimsInPath,
+		UnprotectedNotice:      unprotectedNotice,
+		ActiveShims:            activeShims,
+		ShimsInPath:            shimsInPath,
+		DiscoveredConfig:       discoveredConfig,
+		DeprecatedDefaultAlias: deprecatedDefaultAlias,
+		AuditLogBytes:          auditLogBytes,
+		ReclaimableScratchDirs: reclaimableScratch,
 	}
 }
 
@@ -841,9 +929,50 @@ func CheckToolchainShims(ctx context.Context, opts Options) []CheckResult {
 		shimDir = filepath.Join(opts.HomeDir, ".airlock", "bin")
 	}
 
-	// 1. Presence of shim directory in $PATH
-	pathEnv := opts.PathEnv
-	pathEntries := filepath.SplitList(pathEnv)
+	// 1. Inspect Active Shim Inventory first so shims-path-configured avoids false
+	// warnings on clean workstations and CI runners using direct `airlock run`.
+	mgr := shim.NewManager()
+	pathVar := opts.PathEnv
+	if pathVar == "" {
+		pathVar = os.Getenv("PATH")
+	}
+
+	if strings.TrimSpace(shimDir) == "" {
+		results = append(results, CheckResult{
+			ID:             "shims-path-configured",
+			Category:       "Toolchain Shims",
+			Status:         StatusWarn,
+			Title:          "Toolchain shims in $PATH",
+			Details:        "Unable to determine shim directory ($HOME is unset)",
+			Recommendation: "Set HOME or pass --target to inspect toolchain shims.",
+		})
+		results = append(results, CheckResult{
+			ID:             "shims-inventory",
+			Category:       "Toolchain Shims",
+			Status:         StatusWarn,
+			Title:          "Active shim inventory",
+			Details:        "Unable to inspect shims because $HOME is unset",
+			Recommendation: "Set HOME and run 'airlock shim install' if you want transparent shims.",
+		})
+		return results
+	}
+
+	shims, err := mgr.ListWithPath(shimDir, pathVar)
+	var activeTools []string
+	var missingHostTools []string
+	if err == nil {
+		for _, s := range shims {
+			if s.Installed {
+				activeTools = append(activeTools, s.Tool)
+				if s.TargetHostBinary == "" {
+					missingHostTools = append(missingHostTools, s.Tool)
+				}
+			}
+		}
+	}
+
+	// 2. Presence of shim directory in $PATH
+	pathEntries := filepath.SplitList(pathVar)
 	cleanShimDir := filepath.Clean(shimDir)
 
 	foundInPath := false
@@ -853,6 +982,9 @@ func CheckToolchainShims(ctx context.Context, opts Options) []CheckResult {
 	}
 
 	for _, entry := range pathEntries {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
 		cleanEntry := filepath.Clean(entry)
 		if cleanEntry == cleanShimDir || (altShimDir != "" && cleanEntry == altShimDir) {
 			foundInPath = true
@@ -860,6 +992,7 @@ func CheckToolchainShims(ctx context.Context, opts Options) []CheckResult {
 		}
 	}
 
+	safeQuotedShim := "'" + strings.ReplaceAll(cleanShimDir, "'", `'\''`) + "'"
 	if foundInPath {
 		results = append(results, CheckResult{
 			ID:       "shims-path-configured",
@@ -868,24 +1001,36 @@ func CheckToolchainShims(ctx context.Context, opts Options) []CheckResult {
 			Title:    "Toolchain shims in $PATH",
 			Details:  fmt.Sprintf("Shim directory (%s) is active in $PATH", shimDir),
 		})
+	} else if err == nil && len(activeTools) == 0 {
+		results = append(results, CheckResult{
+			ID:       "shims-path-configured",
+			Category: "Toolchain Shims",
+			Status:   StatusSkipped,
+			Title:    "Toolchain shims in $PATH",
+			Details:  "No toolchain shims installed; $PATH wiring is optional when using direct 'airlock run'",
+		})
+	} else if err != nil {
+		results = append(results, CheckResult{
+			ID:             "shims-path-configured",
+			Category:       "Toolchain Shims",
+			Status:         StatusWarn,
+			Title:          "Toolchain shims in $PATH",
+			Details:        fmt.Sprintf("Unable to verify shim inventory in %s (%v); directory is not in $PATH", shimDir, err),
+			Recommendation: fmt.Sprintf("Inspect permissions on %s or run 'airlock shim status'.", shimDir),
+		})
 	} else {
 		results = append(results, CheckResult{
 			ID:             "shims-path-configured",
 			Category:       "Toolchain Shims",
 			Status:         StatusWarn,
 			Title:          "Toolchain shims in $PATH",
-			Details:        fmt.Sprintf("Shim directory (%s) is not in $PATH", shimDir),
-			Recommendation: fmt.Sprintf("Add 'export PATH=\"%s:$PATH\"' to your shell profile (~/.zshrc or ~/.bashrc) for transparent CLI interception.", shimDir),
+			Details:        fmt.Sprintf("Shim directory (%s) is not in $PATH (%d active shim(s) shadowed)", shimDir, len(activeTools)),
+			Recommendation: fmt.Sprintf("Add 'export PATH=%s:$PATH' to your shell profile (~/.zshrc or ~/.bashrc) for transparent CLI interception.", safeQuotedShim),
+			FixCommand:     fmt.Sprintf("export PATH=%s:\"$PATH\"", safeQuotedShim),
 		})
 	}
 
-	// 2. Active Shim Inventory
-	mgr := shim.NewManager()
-	pathVar := opts.PathEnv
-	if pathVar == "" {
-		pathVar = os.Getenv("PATH")
-	}
-	shims, err := mgr.ListWithPath(shimDir, pathVar)
+	// 3. Emit Active Shim Inventory result
 	if err != nil {
 		results = append(results, CheckResult{
 			ID:             "shims-inventory",
@@ -893,20 +1038,10 @@ func CheckToolchainShims(ctx context.Context, opts Options) []CheckResult {
 			Status:         StatusWarn,
 			Title:          "Active shim inventory",
 			Details:        fmt.Sprintf("Unable to inspect shims in %s: %v", shimDir, err),
-			Recommendation: fmt.Sprintf("Run 'airlock shim install --target %s' to install transparent shims.", shimDir),
+			Recommendation: fmt.Sprintf("Run 'airlock shim install --target %s' to install transparent shims.", safeQuotedShim),
+			FixCommand:     fmt.Sprintf("airlock shim install --target %s", safeQuotedShim),
 		})
 	} else {
-		var activeTools []string
-		var missingHostTools []string
-		for _, s := range shims {
-			if s.Installed {
-				activeTools = append(activeTools, s.Tool)
-				if s.TargetHostBinary == "" {
-					missingHostTools = append(missingHostTools, s.Tool)
-				}
-			}
-		}
-
 		if len(activeTools) > 0 {
 			if len(missingHostTools) > 0 {
 				results = append(results, CheckResult{
@@ -916,6 +1051,7 @@ func CheckToolchainShims(ctx context.Context, opts Options) []CheckResult {
 					Title:          "Active shim inventory",
 					Details:        fmt.Sprintf("%d shims active (%s), but %d host binaries are missing: %s", len(activeTools), strings.Join(activeTools, ", "), len(missingHostTools), strings.Join(missingHostTools, ", ")),
 					Recommendation: "Install the missing host tools or run 'airlock shim uninstall' if not needed.",
+					FixCommand:     "airlock shim uninstall",
 				})
 			} else {
 				results = append(results, CheckResult{
@@ -934,6 +1070,7 @@ func CheckToolchainShims(ctx context.Context, opts Options) []CheckResult {
 				Title:          "Active shim inventory",
 				Details:        fmt.Sprintf("0 shims currently installed in %s", shimDir),
 				Recommendation: "Run 'airlock shim install' if you wish to enable transparent interception for npm/pip/cargo.",
+				FixCommand:     "airlock shim install",
 			})
 		}
 	}
@@ -1071,9 +1208,53 @@ func CheckDeclarativeConfig(ctx context.Context, opts Options) []CheckResult {
 	return results
 }
 
+// JSONOptions controls report JSON compactness and filtering.
+type JSONOptions struct {
+	Compact    bool // Collapse SKIPPED checks into skipped_ids and omit verbose why_details unless IncludeWhy is true
+	IncludeWhy bool // Include why_details on each check
+	OnlyIssues bool // Retain only WARN and FAIL checks in results
+}
+
 // ToJSON serializes the diagnostic report into formatted JSON.
 func (r *Report) ToJSON() ([]byte, error) {
 	return json.MarshalIndent(r, "", "  ")
+}
+
+// ToJSONWithOptions serializes the diagnostic report according to JSONOptions.
+func (r *Report) ToJSONWithOptions(opts JSONOptions) ([]byte, error) {
+	if !opts.Compact && opts.IncludeWhy && !opts.OnlyIssues {
+		return r.ToJSON()
+	}
+	cp := *r
+	cp.Results = make([]CheckResult, 0, len(r.Results))
+	var skippedIDs []string
+	for _, res := range r.Results {
+		if opts.OnlyIssues && res.Status != StatusWarn && res.Status != StatusFail {
+			if res.Status == StatusSkipped {
+				skippedIDs = append(skippedIDs, res.ID)
+			}
+			continue
+		}
+		if opts.Compact && res.Status == StatusSkipped {
+			skippedIDs = append(skippedIDs, res.ID)
+			continue
+		}
+		item := res
+		if !opts.IncludeWhy {
+			item.WhyDetails = ""
+		}
+		if opts.Compact && item.Status == StatusPass {
+			item.Recommendation = ""
+		}
+		cp.Results = append(cp.Results, item)
+	}
+	if len(skippedIDs) > 0 {
+		cp.SkippedIDs = skippedIDs
+	}
+	if opts.Compact {
+		return json.Marshal(&cp)
+	}
+	return json.MarshalIndent(&cp, "", "  ")
 }
 
 // FormatTerminal generates an ANSI styled text summary suitable for CLI terminal output.

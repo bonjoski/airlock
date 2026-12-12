@@ -85,14 +85,17 @@ func (e *FixForwardError) Render(w io.Writer, asJSON bool, showWhy bool) error {
 		whyLine := why
 		if !showWhy && deepWhy != "" {
 			codeArg := sanitizeSingleLine(strings.ToLower(e.Code))
-			hint := fmt.Sprintf("re-run with --why or `%s explain %s` for details", tool, codeArg)
-			if e.ExitCode == 0 || codeArg == "" || strings.HasPrefix(codeArg, "airlock_explain_") {
-				hint = "re-run with --why for details"
-			}
-			if whyLine != "" {
-				whyLine = fmt.Sprintf("%s (%s)", whyLine, hint)
-			} else {
-				whyLine = fmt.Sprintf("Run `%s explain %s` (or re-run with --why) for details.", tool, codeArg)
+			isUsageErr := e.ExitCode == ExitUsage || codeArg == "airlock_cli_usage_error"
+			if !isUsageErr {
+				hint := fmt.Sprintf("re-run with --why or `%s explain %s` for details", tool, codeArg)
+				if e.ExitCode == 0 || codeArg == "" || strings.HasPrefix(codeArg, "airlock_explain_") {
+					hint = "re-run with --why for details"
+				}
+				if whyLine != "" {
+					whyLine = fmt.Sprintf("%s (%s)", whyLine, hint)
+				} else {
+					whyLine = fmt.Sprintf("Run `%s explain %s` (or re-run with --why) for details.", tool, codeArg)
+				}
 			}
 		}
 		if _, err := fmt.Fprintf(w, "  Why:  %s\n", whyLine); err != nil {

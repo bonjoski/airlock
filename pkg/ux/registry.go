@@ -120,7 +120,7 @@ func CommandRegistry() []CommandSpec {
 		{
 			Name:    "doctor",
 			Group:   GroupStartHere,
-			Usage:   "airlock doctor [--json] [--why] [--quiet] [--fix] [--ai] [--workspace <path>]",
+			Usage:   "airlock doctor [--json] [--all] [--only-issues] [--strict-posture] [--why] [--quiet] [--fix] [--ai] [--workspace <path>]",
 			Summary: "Check kernel sandbox readiness, caches, shims, and $HOME posture (nested-sandbox aware)",
 		},
 		{
@@ -361,24 +361,50 @@ func RenderFlagSetHelp(w io.Writer, usageHeader string, fs *flag.FlagSet) {
 	}
 }
 
+// normalizeGoFlagParseErr converts Go flag's single-dash multi-char error format
+// ("flag provided but not defined: -bogus-flag") into canonical POSIX double-dash syntax ("--bogus-flag").
+func normalizeGoFlagParseErr(raw string) string {
+	const prefix = "flag provided but not defined: -"
+	if idx := strings.Index(raw, prefix); idx != -1 {
+		rest := raw[idx+len(prefix):]
+		name := rest
+		suffix := ""
+		if sp := strings.IndexAny(rest, " \t\n"); sp != -1 {
+			name = rest[:sp]
+			suffix = rest[sp:]
+		}
+		trimmed := strings.TrimLeft(name, "-")
+		if len(trimmed) > 1 {
+			return raw[:idx] + "unknown flag --" + trimmed + suffix
+		}
+		if len(trimmed) == 1 {
+			return raw[:idx] + "unknown flag -" + trimmed + suffix
+		}
+	}
+	return raw
+}
+
 // FormatUnknownFlagError constructs a UB-CLI-v2 FixForwardError (exit 2) for flag parsing errors.
 func FormatUnknownFlagError(cmdName, parseErr, remediationCmd string) *FixForwardError {
 	cleanCmd := sanitizeSingleLine(cmdName)
 	if cleanCmd == "" {
 		cleanCmd = "airlock"
 	}
-	cleanErr := sanitizeSingleLine(parseErr)
-	// Normalize Go's single-dash flag error format ("flag provided but not defined: -foo") to clearer prose
+	cleanErr := normalizeGoFlagParseErr(sanitizeSingleLine(parseErr))
 	summary := fmt.Sprintf("Invalid flag for %s: %s", cleanCmd, cleanErr)
 	if remediationCmd == "" {
 		remediationCmd = cleanCmd + " --help"
+	}
+	whyOneLiner := fmt.Sprintf("Run `%s --help` to see all supported flags and syntax.", cleanCmd)
+	if cleanCmd == "airlock" {
+		whyOneLiner = "Run `airlock --help` (or `airlock --help --all`) to see supported commands and flags."
 	}
 	return &FixForwardError{
 		Tool:           "airlock",
 		Code:           "AIRLOCK_CLI_USAGE_ERROR",
 		Summary:        summary,
 		RemediationCmd: remediationCmd,
-		WhyOneLiner:    fmt.Sprintf("Run `%s --help` to see all supported flags and syntax.", cleanCmd),
+		WhyOneLiner:    whyOneLiner,
 		DeepWhy:        fmt.Sprintf("Flag parser for %q rejected the provided arguments (%s). Use `--help` for canonical double-dash flags or `airlock --help --all` for the complete flag catalog.", cleanCmd, cleanErr),
 		References:     []string{"UB-CLI-v2", "RFC-2026-11-30-76"},
 		ExitCode:       ExitUsage,

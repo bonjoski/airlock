@@ -399,6 +399,84 @@ func TestAdversarial_UnknownFlag_UBCLIv2_Exit2_JSONAndCalmStderr(t *testing.T) {
 		})
 	}
 
+	// Verify root unknown flags are intercepted before `airlock run` shorthand fallthrough
+	t.Run("root_unknown_flag/text", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := dispatch([]string{"--bogus-flag-probe"}, &stdout, &stderr)
+		if code != ux.ExitUsage {
+			t.Fatalf("root --bogus-flag-probe exited %d, want %d (stderr=%q)", code, ux.ExitUsage, stderr.String())
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("root --bogus-flag-probe wrote to stdout: %q", stdout.String())
+		}
+		errText := stderr.String()
+		if !strings.Contains(errText, "--bogus-flag-probe") {
+			t.Fatalf("expected canonical double-dash --bogus-flag-probe in stderr:\n%s", errText)
+		}
+		if !strings.Contains(errText, "Fix:  airlock --help") {
+			t.Fatalf("expected Fix: airlock --help in root unknown flag stderr:\n%s", errText)
+		}
+		if strings.Contains(errText, "airlock_cli_usage_error") || strings.Contains(errText, "re-run with --why") {
+			t.Fatalf("root unknown flag leaked internal error code or unworkable --why hint:\n%s", errText)
+		}
+	})
+
+	t.Run("root_unknown_flag/json", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := dispatch([]string{"--bogus-flag-probe", "--json"}, &stdout, &stderr)
+		if code != ux.ExitUsage {
+			t.Fatalf("root --bogus-flag-probe --json exited %d, want %d", code, ux.ExitUsage)
+		}
+		if stdout.Len() != 0 {
+			t.Fatalf("root --bogus-flag-probe --json wrote to stdout: %q", stdout.String())
+		}
+		var decoded ux.FixForwardError
+		if err := json.Unmarshal(stderr.Bytes(), &decoded); err != nil {
+			t.Fatalf("invalid FixForwardError JSON: %v (raw=%q)", err, stderr.String())
+		}
+		if decoded.RemediationCmd != "airlock --help" || decoded.ExitCode != ux.ExitUsage {
+			t.Fatalf("unexpected FixForwardError payload: %+v", decoded)
+		}
+	})
+
+	t.Run("root_unknown_flag/json_false_override", func(t *testing.T) {
+		t.Setenv("AIRLOCK_OUTPUT", "json")
+		var stdout, stderr bytes.Buffer
+		code := dispatch([]string{"--bogus-flag-probe", "--json=false"}, &stdout, &stderr)
+		if code != ux.ExitUsage {
+			t.Fatalf("expected exit 2, got %d", code)
+		}
+		if strings.HasPrefix(strings.TrimSpace(stderr.String()), "{") {
+			t.Fatalf("expected --json=false to override AIRLOCK_OUTPUT=json, got JSON:\n%s", stderr.String())
+		}
+	})
+
+	t.Run("doctor_compact_json_and_strict_posture", func(t *testing.T) {
+		ws := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		code := dispatch([]string{"doctor", "--workspace", ws, "--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("doctor --json exited %d (stderr=%q)", code, stderr.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("doctor --json invalid JSON: %v", err)
+		}
+		if _, ok := payload["posture_status"]; !ok {
+			t.Fatalf("doctor --json missing posture_status: %s", stdout.String())
+		}
+		if _, ok := payload["ephemeral_home"]; !ok {
+			t.Fatalf("doctor --json missing ephemeral_home: %s", stdout.String())
+		}
+
+		// --strict-posture fails closed when workspace has no strict_home config (or nested/warnings)
+		var strictOut, strictErr bytes.Buffer
+		strictCode := dispatch([]string{"doctor", "--workspace", ws, "--strict-posture", "--json"}, &strictOut, &strictErr)
+		if strictCode == 0 {
+			t.Fatalf("expected doctor --strict-posture to exit non-zero without strict_home, got 0 (out=%s)", strictOut.String())
+		}
+	})
+
 	// Verify AIRLOCK_OUTPUT=json triggers JSON parse error even without --json flag
 	t.Run("AIRLOCK_OUTPUT_env", func(t *testing.T) {
 		t.Setenv("AIRLOCK_OUTPUT", "json")

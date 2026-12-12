@@ -80,9 +80,128 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	case "run", "exec":
 		return runExec(args[1:], stdout, stderr)
 	default:
+		// Intercept unknown leading -*/--* flags before direct shorthand fallthrough
+		// to `airlock run`, while preserving valid shorthand like `airlock --airgap npm test`.
+		if strings.HasPrefix(firstArg, "-") && firstArg != "-" && firstArg != "--" {
+			if badFlag := findUnknownLeadingRunFlag(args); badFlag != "" {
+				ffe := ux.FormatUnknownFlagError("airlock", fmt.Sprintf("flag provided but not defined: %s", badFlag), "airlock --help")
+				_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+				return ux.ExitUsage
+			}
+		}
 		// Direct shorthand: airlock npm install, airlock --airgap npm install
 		return runExec(args, stdout, stderr)
 	}
+}
+
+type runFlagOptions struct {
+	configPath        string
+	airgap            bool
+	allowDirectNet    bool
+	allowDomains      string
+	allowEgress       string
+	keylessProxy      string
+	keepEnv           string
+	vetEnabled        bool
+	vetStrict         bool
+	vetTool           string
+	nonInteractive    bool
+	workspace         string
+	scratchBase       string
+	strictHome        bool
+	enableHoneytokens bool
+	profileName       string
+	microvm           bool
+	leaseSecrets      string
+	sessionTicket     string
+	debug             bool
+	showWhy           bool
+	asJSON            bool
+	dryRun            bool
+	quiet             bool
+}
+
+func newRunFlagSet() (*flag.FlagSet, *runFlagOptions) {
+	fs := flag.NewFlagSet("airlock run", flag.ContinueOnError)
+	opts := &runFlagOptions{}
+
+	fs.StringVar(&opts.configPath, "config", "", "Path to declarative policy file")
+	fs.StringVar(&opts.profileName, "profile", "", fmt.Sprintf("Execution profile: %s", ux.ProfileNamesCSV()))
+	fs.BoolVar(&opts.microvm, "microvm", false, "Tier 2 hypervisor MicroVM isolation via Aegisbox")
+	fs.StringVar(&opts.leaseSecrets, "lease-secret", "", "Comma-separated secrets to lease via Locksmith")
+	fs.StringVar(&opts.sessionTicket, "session-ticket", "", "Session ticket for batch agent sub-commands")
+	fs.BoolVar(&opts.debug, "debug", false, "Enable verbose diagnostics (e.g. ELF pre-pass)")
+	fs.BoolVar(&opts.showWhy, "why", false, "Progressive disclosure of sandbox confinement details on errors")
+	fs.BoolVar(&opts.asJSON, "json", false, "Emit structured JSON output (or UB-CLI-v2 FixForwardError JSON on errors)")
+	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview compiled SBPL/Landlock policy, mounts, and scrubbed env keys (zero execs, zero leases)")
+	fs.BoolVar(&opts.quiet, "quiet", false, "Suppress non-essential warnings")
+	fs.BoolVar(&opts.quiet, "q", false, "Shorthand for --quiet")
+	fs.BoolVar(&opts.airgap, "airgap", false, "Offline isolation (denies all outbound network traffic)")
+	fs.BoolVar(&opts.allowDirectNet, "net", false, "Permit direct external network (development escape hatch; human-approved only)")
+	fs.StringVar(&opts.allowDomains, "allow-domain", "", "Deprecated alias for --allow-egress (prefer --allow-egress)")
+	fs.StringVar(&opts.allowEgress, "allow-egress", "", "Comma-separated declared API/registry hostnames (rejects wildcards/RFC1918/IMDS on untrusted-agent)")
+	fs.StringVar(&opts.keylessProxy, "keyless-proxy", "", "Strict loopback proxy ip:port (127.0.0.1:<port> or [::1]:<port>)")
+	fs.StringVar(&opts.keepEnv, "keep-env", "", "Preserve environment variable keys")
+	fs.BoolVar(&opts.vetEnabled, "vet", false, "Enable Argus static analysis inspection")
+	fs.BoolVar(&opts.vetStrict, "vet-strict", false, "Fail closed on high/critical findings (exit 30)")
+	fs.StringVar(&opts.vetTool, "vetpkg", "", "Deprecated alias for --argus")
+	fs.StringVar(&opts.vetTool, "argus", "", "Path to external argus analyzer")
+	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "Force headless non-interactive pipe")
+	fs.StringVar(&opts.workspace, "workspace", "", "Override workspace root")
+	fs.StringVar(&opts.scratchBase, "scratch-base", "", "Scratch directory base")
+	fs.BoolVar(&opts.strictHome, "strict-home", false, "Flip macOS Seatbelt $HOME from denylist to default-deny allowlist")
+	fs.BoolVar(&opts.enableHoneytokens, "honeytokens", false, "Plant profile-safe opt-in canary decoys in virtual HOME with proxy/DNS tripwires")
+
+	return fs, opts
+}
+
+// findUnknownLeadingRunFlag scans leading flag tokens before "--" or the first
+// positional command token and returns the first flag not defined on `airlock run`.
+func findUnknownLeadingRunFlag(args []string) string {
+	fs, _ := newRunFlagSet()
+	type boolFlagger interface {
+		IsBoolFlag() bool
+	}
+	for i := 0; i < len(args); {
+		arg := args[i]
+		if arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-") {
+			return ""
+		}
+		rawName := arg
+		hasEq := false
+		if eq := strings.IndexByte(arg, '='); eq != -1 {
+			rawName = arg[:eq]
+			hasEq = true
+		}
+		if strings.HasPrefix(rawName, "---") {
+			return rawName
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(rawName, "-"), "-")
+		if name == "" {
+			return rawName
+		}
+		if name == "h" || name == "help" {
+			i++
+			continue
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			return "-" + name
+		}
+		if hasEq {
+			i++
+			continue
+		}
+		if bf, ok := f.Value.(boolFlagger); ok && bf.IsBoolFlag() {
+			i++
+			continue
+		}
+		if i+1 < len(args) && args[i+1] == "--" {
+			return ""
+		}
+		i += 2
+	}
+	return ""
 }
 
 func runVersion(args []string, stdout, stderr io.Writer) int {
@@ -401,61 +520,7 @@ func detectProjectType(dir string) string {
 }
 
 func runExec(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("airlock run", flag.ContinueOnError)
-
-	var (
-		configPath        string
-		airgap            bool
-		allowDirectNet    bool
-		allowDomains      string
-		allowEgress       string
-		keylessProxy      string
-		keepEnv           string
-		vetEnabled        bool
-		vetStrict         bool
-		vetTool           string
-		nonInteractive    bool
-		workspace         string
-		scratchBase       string
-		strictHome        bool
-		enableHoneytokens bool
-		profileName       string
-		microvm           bool
-		leaseSecrets      string
-		sessionTicket     string
-		debug             bool
-		showWhy           bool
-		asJSON            bool
-		dryRun            bool
-		quiet             bool
-	)
-
-	fs.StringVar(&configPath, "config", "", "Path to declarative policy file")
-	fs.StringVar(&profileName, "profile", "", fmt.Sprintf("Execution profile: %s", ux.ProfileNamesCSV()))
-	fs.BoolVar(&microvm, "microvm", false, "Tier 2 hypervisor MicroVM isolation via Aegisbox")
-	fs.StringVar(&leaseSecrets, "lease-secret", "", "Comma-separated secrets to lease via Locksmith")
-	fs.StringVar(&sessionTicket, "session-ticket", "", "Session ticket for batch agent sub-commands")
-	fs.BoolVar(&debug, "debug", false, "Enable verbose diagnostics (e.g. ELF pre-pass)")
-	fs.BoolVar(&showWhy, "why", false, "Progressive disclosure of sandbox confinement details on errors")
-	fs.BoolVar(&asJSON, "json", false, "Emit structured JSON output (or UB-CLI-v2 FixForwardError JSON on errors)")
-	fs.BoolVar(&dryRun, "dry-run", false, "Preview compiled SBPL/Landlock policy, mounts, and scrubbed env keys (zero execs, zero leases)")
-	fs.BoolVar(&quiet, "quiet", false, "Suppress non-essential warnings")
-	fs.BoolVar(&quiet, "q", false, "Shorthand for --quiet")
-	fs.BoolVar(&airgap, "airgap", false, "Offline isolation (denies all outbound network traffic)")
-	fs.BoolVar(&allowDirectNet, "net", false, "Permit direct external network (development escape hatch; human-approved only)")
-	fs.StringVar(&allowDomains, "allow-domain", "", "Deprecated alias for --allow-egress (prefer --allow-egress)")
-	fs.StringVar(&allowEgress, "allow-egress", "", "Comma-separated declared API/registry hostnames (rejects wildcards/RFC1918/IMDS on untrusted-agent)")
-	fs.StringVar(&keylessProxy, "keyless-proxy", "", "Strict loopback proxy ip:port (127.0.0.1:<port> or [::1]:<port>)")
-	fs.StringVar(&keepEnv, "keep-env", "", "Preserve environment variable keys")
-	fs.BoolVar(&vetEnabled, "vet", false, "Enable Argus static analysis inspection")
-	fs.BoolVar(&vetStrict, "vet-strict", false, "Fail closed on high/critical findings (exit 30)")
-	fs.StringVar(&vetTool, "vetpkg", "", "Deprecated alias for --argus")
-	fs.StringVar(&vetTool, "argus", "", "Path to external argus analyzer")
-	fs.BoolVar(&nonInteractive, "non-interactive", false, "Force headless non-interactive pipe")
-	fs.StringVar(&workspace, "workspace", "", "Override workspace root")
-	fs.StringVar(&scratchBase, "scratch-base", "", "Scratch directory base")
-	fs.BoolVar(&strictHome, "strict-home", false, "Flip macOS Seatbelt $HOME from denylist to default-deny allowlist")
-	fs.BoolVar(&enableHoneytokens, "honeytokens", false, "Plant profile-safe opt-in canary decoys in virtual HOME with proxy/DNS tripwires")
+	fs, fopts := newRunFlagSet()
 
 	flagArgs, cmdArgs := splitFlagAndCmdArgs(args, fs)
 
@@ -463,6 +528,31 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 	if handled, code := parseFlagSet(fs, flagArgs, stdout, stderr, usageHeader, "airlock run --help"); handled {
 		return code
 	}
+
+	configPath := fopts.configPath
+	airgap := fopts.airgap
+	allowDirectNet := fopts.allowDirectNet
+	allowDomains := fopts.allowDomains
+	allowEgress := fopts.allowEgress
+	keylessProxy := fopts.keylessProxy
+	keepEnv := fopts.keepEnv
+	vetEnabled := fopts.vetEnabled
+	vetStrict := fopts.vetStrict
+	vetTool := fopts.vetTool
+	nonInteractive := fopts.nonInteractive
+	workspace := fopts.workspace
+	scratchBase := fopts.scratchBase
+	strictHome := fopts.strictHome
+	enableHoneytokens := fopts.enableHoneytokens
+	profileName := fopts.profileName
+	microvm := fopts.microvm
+	leaseSecrets := fopts.leaseSecrets
+	sessionTicket := fopts.sessionTicket
+	debug := fopts.debug
+	showWhy := fopts.showWhy
+	asJSON := fopts.asJSON
+	dryRun := fopts.dryRun
+	quiet := fopts.quiet
 
 	effectiveJSON := isJSONOutput(asJSON)
 

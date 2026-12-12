@@ -22,20 +22,21 @@ func isJSONOutput(flagVal bool) bool {
 }
 
 // argsWantJSON inspects raw argument slices for --json/-json or AIRLOCK_OUTPUT=json
-// prior to flag parsing so unknown-flag errors still honor JSON mode.
+// prior to flag parsing so unknown-flag errors still honor JSON mode (last flag wins).
 func argsWantJSON(args []string) bool {
-	if strings.EqualFold(strings.TrimSpace(os.Getenv("AIRLOCK_OUTPUT")), "json") {
-		return true
-	}
+	want := strings.EqualFold(strings.TrimSpace(os.Getenv("AIRLOCK_OUTPUT")), "json")
 	for _, a := range args {
 		if a == "--" {
 			break
 		}
-		if a == "--json" || a == "-json" || a == "--json=true" || a == "-json=true" {
-			return true
+		switch a {
+		case "--json", "-json", "--json=true", "-json=true", "--json=1", "-json=1":
+			want = true
+		case "--json=false", "-json=false", "--json=0", "-json=0":
+			want = false
 		}
 	}
-	return false
+	return want
 }
 
 // argsWantWhy inspects raw argument slices for --why/-why prior to flag parsing.

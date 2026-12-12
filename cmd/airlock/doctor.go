@@ -24,6 +24,9 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	workspace := fs.String("workspace", "", "Override workspace root directory")
 	fixMode := fs.Bool("fix", false, "Automatically repair misconfigured shims, permissions, and declarative policy")
 	showWhy := fs.Bool("why", false, "Show technical Mach/SBPL diagnostic details and nested-sandbox context")
+	showAll := fs.Bool("all", false, "Include all skipped checks and technical details in JSON output")
+	onlyIssues := fs.Bool("only-issues", false, "Emit only WARN and FAIL checks in JSON output")
+	strictPosture := fs.Bool("strict-posture", false, "Exit non-zero unless posture_status is verified and strict_home_active is true")
 	quiet := fs.Bool("quiet", false, "Suppress terminal output (exit code still reflects health)")
 	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
 
@@ -73,7 +76,11 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if effectiveJSON {
-		data, err := report.ToJSON()
+		data, err := report.ToJSONWithOptions(doctor.JSONOptions{
+			Compact:    !*showAll,
+			IncludeWhy: *showWhy || *showAll,
+			OnlyIssues: *onlyIssues,
+		})
 		if err != nil {
 			fmt.Fprintf(stderr, "airlock doctor: failed to serialize JSON report: %v\n", err)
 			return ux.ExitError
@@ -95,6 +102,14 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 
 	if !report.Healthy {
 		return ux.ExitError
+	}
+	if *strictPosture {
+		strictOK := report.PostureStatus == doctor.PostureVerified &&
+			report.PostureSummary != nil &&
+			report.PostureSummary.StrictHomeActive
+		if !strictOK {
+			return ux.ExitError
+		}
 	}
 	return ux.ExitSuccess
 }

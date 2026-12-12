@@ -11,7 +11,7 @@
 - **Model Context Protocol (MCP) Server:** Stdio MCP server (`airlock mcp`) and offline external MCP server wrapper (`airlock mcp wrap`).
 
 ## CLI Command Registry
-- `airlock doctor [--json] [--why] [--quiet] [--fix] [--ai] [--workspace <path>]`: Probe kernel sandbox readiness, caches (`npm`/`pnpm`/`pip`/`uv`/`cargo`/`go`/`swift`), shims, and `$HOME` posture.
+- `airlock doctor [--json] [--all] [--only-issues] [--strict-posture] [--why] [--quiet] [--fix] [--ai] [--workspace <path>]`: Probe kernel sandbox readiness, caches (`npm`/`pnpm`/`pip`/`uv`/`cargo`/`go`/`swift`), shims, and `$HOME` posture (compact JSON with tri-state `posture_status`, `ephemeral_home`, and `skipped_ids`).
 - `airlock init [--type <node|python|rust|go|swift|agent|general>] [--output <path>] [--force] [--json] [--quiet]`: Generate a project-tailored `airlock.yaml` policy file.
 - `airlock explain [sandbox|shims|seatbelt|landlock|ssh|worktree|profiles|strict-home|egress] [--why] [--json]`: Calm progressive-disclosure explanations (`exit 0`, zero warning chrome).
 - `airlock run [flags] -- <command> [args...]` (alias: `exec`): Execute a command under kernel confinement. Supports `--profile`, `--strict-home`, `--airgap`, `--allow-egress`, `--dry-run`, `--config`, `--json`, `--why`, `--quiet`.
