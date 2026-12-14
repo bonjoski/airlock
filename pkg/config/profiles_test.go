@@ -61,8 +61,8 @@ func TestGetBuiltinProfile_OtherProfiles(t *testing.T) {
 	}
 
 	airgap, err := GetBuiltinProfile(ProfileAirgap)
-	if err != nil || !airgap.Network.Airgap {
-		t.Fatalf("airgap profile failed: %v", err)
+	if err != nil || !airgap.Network.Airgap || !airgap.Vetting.Strict {
+		t.Fatalf("airgap profile failed (expect airgap+vet-strict): %v %+v", err, airgap)
 	}
 
 	def, err := GetBuiltinProfile(ProfileDefault)
@@ -71,8 +71,12 @@ func TestGetBuiltinProfile_OtherProfiles(t *testing.T) {
 	}
 
 	standard, err := GetBuiltinProfile(ProfileStandard)
-	if err != nil || standard == nil {
-		t.Fatalf("standard profile failed: %v", err)
+	if err != nil || standard == nil || !standard.Vetting.Strict {
+		t.Fatalf("standard profile failed (expect vet-strict): %v %+v", err, standard)
+	}
+	mcpProf, err := GetBuiltinProfile(ProfileMCP)
+	if err != nil || mcpProf == nil || !mcpProf.Vetting.Strict {
+		t.Fatalf("mcp profile failed (expect vet-strict): %v %+v", err, mcpProf)
 	}
 	if standard.Network.UnknownDomainAction != "refused" {
 		t.Fatalf("expected standard profile to have unknown_domain_action refused, got %s", standard.Network.UnknownDomainAction)

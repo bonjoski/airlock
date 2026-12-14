@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/bonjoski/airlock/pkg/config"
@@ -11,9 +12,13 @@ import (
 // and CI `llms.txt` drift tests all derive from this catalog.
 type ProfileInfo struct {
 	Name              string   `json:"name"`
+	Category          string   `json:"category"`
 	Summary           string   `json:"summary"`
 	UseWhen           string   `json:"use_when"`
 	NetworkPosture    string   `json:"network_posture"`
+	EgressSummary     string   `json:"egress_summary"`
+	LoopbackSummary   string   `json:"loopback_summary"`
+	PathSummary       string   `json:"path_summary"`
 	StrictHome        bool     `json:"strict_home"`
 	VetStrict         bool     `json:"vet_strict"`
 	AntiLoopback      bool     `json:"anti_loopback"`
@@ -25,115 +30,180 @@ type ProfileInfo struct {
 	DenyWrite         []string `json:"deny_write,omitempty"`
 }
 
+// ProfileCategory constants define grouped sections for `airlock profile list`.
+const (
+	CategoryBuildsAndPackages = "Builds & Package Managers"
+	CategoryCodingAgents      = "Coding Agents"
+	CategoryRuntimesAndMCP    = "Runtimes & MCP"
+)
+
+// ProfileDiff describes concrete rule differences between two profiles.
+type ProfileDiff struct {
+	Left             string   `json:"left"`
+	Right            string   `json:"right"`
+	ChangedFlags     []string `json:"changed_flags,omitempty"`
+	AddedDomains     []string `json:"added_domains,omitempty"`
+	RemovedDomains   []string `json:"removed_domains,omitempty"`
+	AddedDenyRead    []string `json:"added_deny_read,omitempty"`
+	RemovedDenyRead  []string `json:"removed_deny_read,omitempty"`
+	AddedDenyWrite   []string `json:"added_deny_write,omitempty"`
+	RemovedDenyWrite []string `json:"removed_deny_write,omitempty"`
+	Identical        bool     `json:"identical"`
+}
+
 var builtinCatalog = []ProfileInfo{
 	{
-		Name:           config.ProfileStandard,
-		Summary:        "Baseline hardened sandbox for polyglot package managers & builds (Go, Rust, Node, Python, Swift)",
-		UseWhen:        "Daily local installs, tests, and builds that need curated package registries.",
-		NetworkPosture: "curated-registries (refuse unknown)",
-		StrictHome:     false,
-		VetStrict:      false,
-		AntiLoopback:   false,
-		Airgap:         false,
-		Aliases:        []string{config.ProfileDefault},
+		Name:            config.ProfileStandard,
+		Category:        CategoryBuildsAndPackages,
+		Summary:         "Baseline hardened sandbox for polyglot package managers & builds (Go, Rust, Node, Python, Swift)",
+		UseWhen:         "Daily local installs, tests, and builds that need curated package registries.",
+		NetworkPosture:  "curated-registries (refuse unknown)",
+		EgressSummary:   "registries",
+		LoopbackSummary: "allow",
+		PathSummary:     "inherited",
+		StrictHome:      false,
+		VetStrict:       true,
+		AntiLoopback:    false,
+		Airgap:          false,
+		Aliases:         []string{config.ProfileDefault},
 	},
 	{
-		Name:           config.ProfileAgent,
-		Summary:        "Autonomous coding assistants with AI model API egress, anti-loopback, and auto-leased agent keys",
-		UseWhen:        "Running trusted AI assistants that talk to Anthropic/OpenAI/Gemini and need Locksmith auto-leases.",
-		NetworkPosture: "ai-apis + registries + anti-loopback",
-		StrictHome:     false,
-		VetStrict:      true,
-		AntiLoopback:   true,
-		Airgap:         false,
+		Name:            config.ProfileAgent,
+		Category:        CategoryCodingAgents,
+		Summary:         "Autonomous coding assistants with AI model API egress, anti-loopback, and auto-leased agent keys",
+		UseWhen:         "Running trusted AI assistants that talk to Anthropic/OpenAI/Gemini and need Locksmith auto-leases.",
+		NetworkPosture:  "ai-apis + registries + anti-loopback",
+		EgressSummary:   "ai+registries",
+		LoopbackSummary: "blocked",
+		PathSummary:     "inherited",
+		StrictHome:      false,
+		VetStrict:       true,
+		AntiLoopback:    true,
+		Airgap:          false,
 	},
 	{
-		Name:           config.ProfileDevAgent,
-		Summary:        "Developer coding agents with expanded host credential masking (~/.ssh, ~/.aws, ~/.gnupg, ~/.config/gh)",
-		UseWhen:        "Interactive or headless coding agents (Claude Code, Codex, Aider) operating on your repo without auto-leasing.",
-		NetworkPosture: "ai-apis + registries + anti-loopback",
-		StrictHome:     false,
-		VetStrict:      true,
-		AntiLoopback:   true,
-		Airgap:         false,
+		Name:            config.ProfileDevAgent,
+		Category:        CategoryCodingAgents,
+		Summary:         "Interactive coding agents with expanded host credential masking (~/.ssh, ~/.aws, ~/.gnupg, ~/.config/gh)",
+		UseWhen:         "Interactive or headless coding agents (Claude Code, Codex, Aider) operating on your repo without auto-leasing.",
+		NetworkPosture:  "ai-apis + registries + anti-loopback",
+		EgressSummary:   "ai+registries",
+		LoopbackSummary: "blocked",
+		PathSummary:     "inherited",
+		StrictHome:      false,
+		VetStrict:       true,
+		AntiLoopback:    true,
+		Airgap:          false,
 	},
 	{
-		Name:           config.ProfileUntrustedAgent,
-		Summary:        "Strict confinement for third-party agent frameworks (immutable PATH, --strict-home, --vet-strict, WAN=DENY)",
-		UseWhen:        "Running unfamiliar or third-party agent runtimes; add --allow-egress or --keyless-proxy for API access.",
-		NetworkPosture: "WAN=DENY (declared --allow-egress or --keyless-proxy only)",
-		StrictHome:     true,
-		VetStrict:      true,
-		AntiLoopback:   true,
-		Airgap:         true,
+		Name:            config.ProfileUntrustedAgent,
+		Category:        CategoryCodingAgents,
+		Summary:         "Strict confinement for third-party agent frameworks (immutable PATH, --strict-home, --vet-strict, WAN=DENY)",
+		UseWhen:         "Running unfamiliar or third-party agent runtimes; add --allow-egress or --keyless-proxy for API access.",
+		NetworkPosture:  "WAN=DENY (declared --allow-egress or --keyless-proxy only)",
+		EgressSummary:   "none (opt-in)",
+		LoopbackSummary: "blocked",
+		PathSummary:     "immutable",
+		StrictHome:      true,
+		VetStrict:       true,
+		AntiLoopback:    true,
+		Airgap:          true,
 	},
 	{
-		Name:           config.ProfileStrict,
-		Summary:        "Default-deny $HOME (--strict-home) with strict Argus/Siren pre-execution vetting (--vet-strict)",
-		UseWhen:        "High-assurance local builds and CI verification where $HOME must be allowlist-only.",
-		NetworkPosture: "proxy-filtered",
-		StrictHome:     true,
-		VetStrict:      true,
-		AntiLoopback:   false,
-		Airgap:         false,
+		Name:            config.ProfileStrict,
+		Category:        CategoryBuildsAndPackages,
+		Summary:         "Default-deny $HOME (--strict-home) with strict Argus/Siren pre-execution vetting (--vet-strict)",
+		UseWhen:         "High-assurance local builds and CI verification where $HOME must be allowlist-only.",
+		NetworkPosture:  "proxy-filtered",
+		EgressSummary:   "proxy",
+		LoopbackSummary: "allow",
+		PathSummary:     "inherited",
+		StrictHome:      true,
+		VetStrict:       true,
+		AntiLoopback:    false,
+		Airgap:          false,
 	},
 	{
-		Name:           config.ProfileAirgap,
-		Summary:        "Total offline kernel isolation (denies all outbound network traffic)",
-		UseWhen:        "Offline builds, auditing untrusted repos, or zero-egress code exploration.",
-		NetworkPosture: "WAN=DENY (offline)",
-		StrictHome:     false,
-		VetStrict:      false,
-		AntiLoopback:   false,
-		Airgap:         true,
+		Name:            config.ProfileAirgap,
+		Category:        CategoryBuildsAndPackages,
+		Summary:         "Total offline kernel isolation (denies all outbound network traffic)",
+		UseWhen:         "Offline builds, auditing untrusted repos, or zero-egress code exploration.",
+		NetworkPosture:  "WAN=DENY (offline)",
+		EgressSummary:   "offline",
+		LoopbackSummary: "offline",
+		PathSummary:     "inherited",
+		StrictHome:      false,
+		VetStrict:       true,
+		AntiLoopback:    false,
+		Airgap:          true,
 	},
 	{
-		Name:           config.ProfileAntiLoopback,
-		Summary:        "Hardened anti-loopback confinement blocking host localhost control-plane probing (CVE-2026-25253)",
-		UseWhen:        "Blocking localhost SSRF/control-plane pivoting (8080, 9090, 2375, 11434) while retaining curated egress.",
-		NetworkPosture: "ai-apis + registries + strict anti-loopback",
-		StrictHome:     false,
-		VetStrict:      true,
-		AntiLoopback:   true,
-		Airgap:         false,
+		Name:            config.ProfileAntiLoopback,
+		Category:        CategoryRuntimesAndMCP,
+		Summary:         "Hardened anti-loopback confinement blocking host localhost control-plane probing (CVE-2026-25253)",
+		UseWhen:         "Blocking localhost SSRF/control-plane pivoting (8080, 9090, 2375, 11434) while retaining curated egress.",
+		NetworkPosture:  "ai-apis + registries + strict anti-loopback",
+		EgressSummary:   "ai+registries",
+		LoopbackSummary: "blocked",
+		PathSummary:     "inherited",
+		StrictHome:      false,
+		VetStrict:       true,
+		AntiLoopback:    true,
+		Airgap:          false,
 	},
 	{
-		Name:           config.ProfileMCPGateway,
-		Summary:        "Model Context Protocol gateways with anti-loopback and credential isolation (CVE-2026-125926)",
-		UseWhen:        "Confining local MCP gateways that connect to remote APIs without accessing host credentials or localhost.",
-		NetworkPosture: "ai-apis + registries + anti-loopback",
-		StrictHome:     false,
-		VetStrict:      true,
-		AntiLoopback:   true,
-		Airgap:         false,
+		Name:            config.ProfileMCPGateway,
+		Category:        CategoryRuntimesAndMCP,
+		Summary:         "Model Context Protocol gateways with anti-loopback and credential isolation (CVE-2026-125926)",
+		UseWhen:         "Confining local MCP gateways that connect to remote APIs without accessing host credentials or localhost.",
+		NetworkPosture:  "ai-apis + registries + anti-loopback",
+		EgressSummary:   "ai+registries",
+		LoopbackSummary: "blocked",
+		PathSummary:     "inherited",
+		StrictHome:      false,
+		VetStrict:       true,
+		AntiLoopback:    true,
+		Airgap:          false,
 	},
 	{
-		Name:           config.ProfileMCP,
-		Summary:        "Hermetic MCP server wrapper with zero WAN egress and explicit loopback/UDS allowances",
-		UseWhen:        "Used by `airlock mcp wrap` to confine stdio MCP servers offline.",
-		NetworkPosture: "WAN=DENY (loopback/UDS only)",
-		StrictHome:     false,
-		VetStrict:      false,
-		AntiLoopback:   false,
-		Airgap:         false,
+		Name:            config.ProfileMCP,
+		Category:        CategoryRuntimesAndMCP,
+		Summary:         "Hermetic MCP server wrapper with zero WAN egress and explicit loopback/UDS allowances",
+		UseWhen:         "Used by `airlock mcp wrap` to confine stdio MCP servers offline.",
+		NetworkPosture:  "WAN=DENY (loopback/UDS only)",
+		EgressSummary:   "wan=deny",
+		LoopbackSummary: "uds/loopback",
+		PathSummary:     "inherited",
+		StrictHome:      false,
+		VetStrict:       true,
+		AntiLoopback:    false,
+		Airgap:          false,
 	},
 	{
-		Name:           config.ProfileWebWorker,
-		Summary:        "Web application runtimes defended against webshell execution (blocks /bin/sh, bash, zsh, python3)",
-		UseWhen:        "Confining local web servers or SSR workers against command-injection shell spawns.",
-		NetworkPosture: "curated-registries",
-		StrictHome:     false,
-		VetStrict:      true,
-		AntiLoopback:   false,
-		Airgap:         false,
+		Name:            config.ProfileWebWorker,
+		Category:        CategoryRuntimesAndMCP,
+		Summary:         "Web application runtimes defended against webshell execution (blocks /bin/sh, bash, zsh, python3)",
+		UseWhen:         "Confining local web servers or SSR workers against command-injection shell spawns.",
+		NetworkPosture:  "curated-registries",
+		EgressSummary:   "registries",
+		LoopbackSummary: "allow",
+		PathSummary:     "inherited",
+		StrictHome:      false,
+		VetStrict:       true,
+		AntiLoopback:    false,
+		Airgap:          false,
 	},
 	{
 		Name:              config.ProfileDefault,
+		Category:          CategoryBuildsAndPackages,
 		Summary:           "Deprecated alias for 'standard' (use --profile standard)",
 		UseWhen:           "Legacy compatibility only; prefer --profile standard.",
 		NetworkPosture:    "curated-registries (refuse unknown)",
+		EgressSummary:     "registries",
+		LoopbackSummary:   "allow",
+		PathSummary:       "inherited",
 		StrictHome:        false,
-		VetStrict:         false,
+		VetStrict:         true,
 		AntiLoopback:      false,
 		Airgap:            false,
 		DeprecatedAliasOf: config.ProfileStandard,
@@ -190,4 +260,50 @@ func Lookup(name string) (ProfileInfo, bool) {
 		}
 	}
 	return ProfileInfo{}, false
+}
+
+func stringSetDiff(left, right []string) (added, removed []string) {
+	lset := make(map[string]struct{}, len(left))
+	rset := make(map[string]struct{}, len(right))
+	for _, s := range left {
+		lset[s] = struct{}{}
+	}
+	for _, s := range right {
+		rset[s] = struct{}{}
+		if _, ok := lset[s]; !ok {
+			added = append(added, s)
+		}
+	}
+	for _, s := range left {
+		if _, ok := rset[s]; !ok {
+			removed = append(removed, s)
+		}
+	}
+	return added, removed
+}
+
+// Diff computes a deterministic comparison between two resolved ProfileInfo definitions.
+func Diff(a, b ProfileInfo) ProfileDiff {
+	d := ProfileDiff{Left: a.Name, Right: b.Name}
+	if a.StrictHome != b.StrictHome {
+		d.ChangedFlags = append(d.ChangedFlags, fmt.Sprintf("strict_home: %t -> %t", a.StrictHome, b.StrictHome))
+	}
+	if a.VetStrict != b.VetStrict {
+		d.ChangedFlags = append(d.ChangedFlags, fmt.Sprintf("vet_strict: %t -> %t", a.VetStrict, b.VetStrict))
+	}
+	if a.AntiLoopback != b.AntiLoopback {
+		d.ChangedFlags = append(d.ChangedFlags, fmt.Sprintf("anti_loopback: %t -> %t", a.AntiLoopback, b.AntiLoopback))
+	}
+	if a.Airgap != b.Airgap {
+		d.ChangedFlags = append(d.ChangedFlags, fmt.Sprintf("airgap: %t -> %t", a.Airgap, b.Airgap))
+	}
+	if a.PathSummary != b.PathSummary {
+		d.ChangedFlags = append(d.ChangedFlags, fmt.Sprintf("path: %s -> %s", a.PathSummary, b.PathSummary))
+	}
+	d.AddedDomains, d.RemovedDomains = stringSetDiff(a.AllowedDomains, b.AllowedDomains)
+	d.AddedDenyRead, d.RemovedDenyRead = stringSetDiff(a.DenyRead, b.DenyRead)
+	d.AddedDenyWrite, d.RemovedDenyWrite = stringSetDiff(a.DenyWrite, b.DenyWrite)
+	d.Identical = len(d.ChangedFlags) == 0 && len(d.AddedDomains) == 0 && len(d.RemovedDomains) == 0 &&
+		len(d.AddedDenyRead) == 0 && len(d.RemovedDenyRead) == 0 && len(d.AddedDenyWrite) == 0 && len(d.RemovedDenyWrite) == 0
+	return d
 }

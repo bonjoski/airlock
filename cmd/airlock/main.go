@@ -100,10 +100,12 @@ type runFlagOptions struct {
 	allowDirectNet    bool
 	allowDomains      string
 	allowEgress       string
+	egressPreset      string
 	keylessProxy      string
 	keepEnv           string
 	vetEnabled        bool
 	vetStrict         bool
+	noVet             bool
 	vetTool           string
 	nonInteractive    bool
 	workspace         string
@@ -125,25 +127,31 @@ func newRunFlagSet() (*flag.FlagSet, *runFlagOptions) {
 	fs := flag.NewFlagSet("airlock run", flag.ContinueOnError)
 	opts := &runFlagOptions{}
 
-	fs.StringVar(&opts.configPath, "config", "", "Path to declarative policy file")
+	fs.StringVar(&opts.configPath, "config", "", "Path to declarative policy file (airlock.yaml > .airlock.yaml)")
 	fs.StringVar(&opts.profileName, "profile", "", fmt.Sprintf("Execution profile: %s", ux.ProfileNamesCSV()))
+	fs.StringVar(&opts.profileName, "p", "", "Shorthand for --profile")
 	fs.BoolVar(&opts.microvm, "microvm", false, "Tier 2 hypervisor MicroVM isolation via Aegisbox")
 	fs.StringVar(&opts.leaseSecrets, "lease-secret", "", "Comma-separated secrets to lease via Locksmith")
 	fs.StringVar(&opts.sessionTicket, "session-ticket", "", "Session ticket for batch agent sub-commands")
 	fs.BoolVar(&opts.debug, "debug", false, "Enable verbose diagnostics (e.g. ELF pre-pass)")
 	fs.BoolVar(&opts.showWhy, "why", false, "Progressive disclosure of sandbox confinement details on errors")
+	fs.BoolVar(&opts.showWhy, "w", false, "Shorthand for --why")
 	fs.BoolVar(&opts.asJSON, "json", false, "Emit structured JSON output (or UB-CLI-v2 FixForwardError JSON on errors)")
+	fs.BoolVar(&opts.asJSON, "j", false, "Shorthand for --json")
 	fs.BoolVar(&opts.dryRun, "dry-run", false, "Preview compiled SBPL/Landlock policy, mounts, and scrubbed env keys (zero execs, zero leases)")
+	fs.BoolVar(&opts.dryRun, "n", false, "Shorthand for --dry-run")
 	fs.BoolVar(&opts.quiet, "quiet", false, "Suppress non-essential warnings")
 	fs.BoolVar(&opts.quiet, "q", false, "Shorthand for --quiet")
 	fs.BoolVar(&opts.airgap, "airgap", false, "Offline isolation (denies all outbound network traffic)")
 	fs.BoolVar(&opts.allowDirectNet, "net", false, "Permit direct external network (development escape hatch; human-approved only)")
 	fs.StringVar(&opts.allowDomains, "allow-domain", "", "Deprecated alias for --allow-egress (prefer --allow-egress)")
 	fs.StringVar(&opts.allowEgress, "allow-egress", "", "Comma-separated declared API/registry hostnames (rejects wildcards/RFC1918/IMDS on untrusted-agent)")
+	fs.StringVar(&opts.egressPreset, "egress-preset", "", fmt.Sprintf("Polyglot registry/CDN egress presets (%s)", strings.Join(config.EgressPresetNames(), ",")))
 	fs.StringVar(&opts.keylessProxy, "keyless-proxy", "", "Strict loopback proxy ip:port (127.0.0.1:<port> or [::1]:<port>)")
 	fs.StringVar(&opts.keepEnv, "keep-env", "", "Preserve environment variable keys")
 	fs.BoolVar(&opts.vetEnabled, "vet", false, "Enable Argus static analysis inspection")
 	fs.BoolVar(&opts.vetStrict, "vet-strict", false, "Fail closed on high/critical findings (exit 30)")
+	fs.BoolVar(&opts.noVet, "no-vet", false, "Explicitly disable default pre-execution command vetting")
 	fs.StringVar(&opts.vetTool, "vetpkg", "", "Deprecated alias for --argus")
 	fs.StringVar(&opts.vetTool, "argus", "", "Path to external argus analyzer")
 	fs.BoolVar(&opts.nonInteractive, "non-interactive", false, "Force headless non-interactive pipe")
@@ -221,12 +229,14 @@ func runVersion(args []string, stdout, stderr io.Writer) int {
 			Version   string `json:"version"`
 			Commit    string `json:"commit"`
 			BuildTime string `json:"build_time"`
+			GoVersion string `json:"go_version"`
 			Platform  string `json:"platform"`
 		}{
 			Tool:      "airlock",
 			Version:   version.Version,
 			Commit:    version.Commit,
 			BuildTime: version.BuildTime,
+			GoVersion: runtime.Version(),
 			Platform:  fmt.Sprintf("%s/%s", runtime.GOOS, runtime.GOARCH),
 		}
 		enc := json.NewEncoder(stdout)
@@ -241,9 +251,9 @@ func runVersion(args []string, stdout, stderr io.Writer) int {
 	}
 
 	if version.Commit != "unknown" && version.Commit != "" {
-		_, _ = fmt.Fprintf(stdout, "Airlock version %s (%s, built %s)\n", version.Version, version.Commit, version.BuildTime)
+		_, _ = fmt.Fprintf(stdout, "Airlock version %s (%s, go=%s, built %s)\n", version.Version, version.Commit, runtime.Version(), version.BuildTime)
 	} else {
-		_, _ = fmt.Fprintf(stdout, "Airlock version %s\n", version.Version)
+		_, _ = fmt.Fprintf(stdout, "Airlock version %s (go=%s)\n", version.Version, runtime.Version())
 	}
 	return ux.ExitSuccess
 }
@@ -538,6 +548,7 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 	keepEnv := fopts.keepEnv
 	vetEnabled := fopts.vetEnabled
 	vetStrict := fopts.vetStrict
+	noVet := fopts.noVet
 	vetTool := fopts.vetTool
 	nonInteractive := fopts.nonInteractive
 	workspace := fopts.workspace
@@ -548,6 +559,7 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 	microvm := fopts.microvm
 	leaseSecrets := fopts.leaseSecrets
 	sessionTicket := fopts.sessionTicket
+	egressPreset := fopts.egressPreset
 	debug := fopts.debug
 	showWhy := fopts.showWhy
 	asJSON := fopts.asJSON
@@ -609,6 +621,10 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 		// If profile is agent and no secrets explicitly specified, auto-lease common agent credentials
 		if strings.EqualFold(profileName, config.ProfileAgent) && leaseSecrets == "" {
 			leaseSecrets = strings.Join(config.AgentDefaultSecrets, ",")
+		}
+	} else if configPath == "" {
+		if prof, err := config.GetBuiltinProfile(config.ProfileStandard); err == nil {
+			loadedCfg = prof
 		}
 	}
 
@@ -691,6 +707,27 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
+	isUntrustedAgent := strings.EqualFold(profileName, config.ProfileUntrustedAgent) || strings.EqualFold(profileName, "untrusted_agent")
+	isStrictProfile := strings.EqualFold(profileName, config.ProfileStrict)
+	isMCPProfile := strings.EqualFold(profileName, config.ProfileMCP) || strings.EqualFold(profileName, "mcp-wrap") || strings.EqualFold(profileName, "mcp_wrap")
+
+	if noVet {
+		if isUntrustedAgent || isStrictProfile || fopts.vetEnabled || fopts.vetStrict {
+			ffe := &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_NO_VET_FORBIDDEN",
+				Summary:        "--no-vet cannot be combined with mandatory-vet profiles (`untrusted-agent`, `strict`) or `--vet`/`--vet-strict`",
+				RemediationCmd: "airlock run --profile strict --dry-run -- <cmd>",
+				WhyOneLiner:    "Mandatory confinement profiles enforce pre-execution command vetting fail-closed.",
+				ExitCode:       ux.ExitUsage,
+			}
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
+			return ux.ExitUsage
+		}
+		vetEnabled = false
+		vetStrict = false
+	}
+
 	var egressHosts []string
 	if allowEgress != "" {
 		for _, h := range strings.Split(allowEgress, ",") {
@@ -710,6 +747,35 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 			_ = ffe.Render(stderr, effectiveJSON, showWhy)
 			return ux.ExitUsage
 		}
+	}
+
+	if egressPreset != "" {
+		if fopts.airgap || (airgap && !isUntrustedAgent) || isMCPProfile {
+			ffe := &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_CONFLICTING_FLAGS",
+				Summary:        "--egress-preset cannot be combined with --airgap, offline profile, or offline `mcp` profile",
+				RemediationCmd: "airlock run --egress-preset node --dry-run -- npm test",
+				WhyOneLiner:    "Offline and MCP profiles disable WAN egress while --egress-preset enables curated registry CDNs.",
+				ExitCode:       ux.ExitUsage,
+			}
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
+			return ux.ExitUsage
+		}
+		presetHosts, pErr := config.ResolveEgressPresets(egressPreset)
+		if pErr != nil {
+			ffe := &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_INVALID_EGRESS_PRESET",
+				Summary:        pErr.Error(),
+				RemediationCmd: "airlock run --egress-preset node,go --dry-run -- true",
+				WhyOneLiner:    fmt.Sprintf("Valid presets: %s.", strings.Join(config.EgressPresetNames(), ", ")),
+				ExitCode:       ux.ExitUsage,
+			}
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
+			return ux.ExitUsage
+		}
+		egressHosts = append(egressHosts, presetHosts...)
 	}
 
 	var validatedKeylessProxy string
@@ -733,7 +799,6 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 		allowedLoopbackPorts = append(allowedLoopbackPorts, int(ap.Port()))
 	}
 
-	isUntrustedAgent := strings.EqualFold(profileName, config.ProfileUntrustedAgent) || strings.EqualFold(profileName, "untrusted_agent")
 	if isUntrustedAgent {
 		strictHome = true
 		if allowDirectNet {
@@ -1214,10 +1279,12 @@ func runProfile(args []string, stdout, stderr io.Writer) int {
 Usage:
   airlock profile list [--json] [-q|--quiet]
   airlock profile show <name> [--json] [-q|--quiet]
+  airlock profile diff <a> <b> [--json] [-q|--quiet]
 
 Subcommands:
-  list  List all built-in execution profiles synced from pkg/profile
-  show  Inspect resolved network, filesystem, and vetting rules for a specific profile`
+  list  List all built-in execution profiles grouped by role
+  show  Inspect resolved network, filesystem, and vetting rules for a specific profile
+  diff  Compare flags, egress domains, and filesystem masks between two profiles`
 
 	if len(args) == 0 {
 		return runProfileList(nil, stdout, stderr)
@@ -1232,6 +1299,8 @@ Subcommands:
 		return runProfileList(args[1:], stdout, stderr)
 	case "show":
 		return runProfileShow(args[1:], stdout, stderr)
+	case "diff":
+		return runProfileDiff(args[1:], stdout, stderr)
 	default:
 		if strings.HasPrefix(first, "-") {
 			// Allow `airlock profile --json` or `airlock profile --quiet` as shorthand for `profile list`
@@ -1240,9 +1309,9 @@ Subcommands:
 		ffe := &ux.FixForwardError{
 			Tool:           "airlock",
 			Code:           "AIRLOCK_CLI_USAGE_ERROR",
-			Summary:        fmt.Sprintf("Unknown profile action %q (supported: list, show)", first),
+			Summary:        fmt.Sprintf("Unknown profile action %q (supported: list, show, diff)", first),
 			RemediationCmd: "airlock profile --help",
-			WhyOneLiner:    "Use `airlock profile list` to browse profiles or `airlock profile show <name>` to inspect one.",
+			WhyOneLiner:    "Use `airlock profile list`, `airlock profile show <name>`, or `airlock profile diff <a> <b>`.",
 			ExitCode:       ux.ExitUsage,
 		}
 		_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
@@ -1279,30 +1348,140 @@ func runProfileList(args []string, stdout, stderr io.Writer) int {
 		return ux.ExitSuccess
 	}
 
+	groups := []string{
+		profile.CategoryBuildsAndPackages,
+		profile.CategoryCodingAgents,
+		profile.CategoryRuntimesAndMCP,
+	}
 	_, _ = fmt.Fprintln(stdout, "Airlock Execution Profiles:")
-	_, _ = fmt.Fprintf(stdout, "  %-17s %-11s %-10s %s\n", "PROFILE", "STRICT-HOME", "VET-STRICT", "SUMMARY")
-	_, _ = fmt.Fprintf(stdout, "  %-17s %-11s %-10s %s\n", "-----------------", "-----------", "----------", "----------------------------------------")
-	for _, p := range catalog {
-		if p.DeprecatedAliasOf != "" {
-			continue
+	for _, cat := range groups {
+		_, _ = fmt.Fprintf(stdout, "\n%s:\n", cat)
+		_, _ = fmt.Fprintf(stdout, "  %-20s %-14s %-12s %-11s %-10s %-9s %s\n", "PROFILE", "EGRESS", "LOOPBACK", "STRICT-HOME", "VET-STRICT", "PATH", "SUMMARY")
+		_, _ = fmt.Fprintf(stdout, "  %-20s %-14s %-12s %-11s %-10s %-9s %s\n", "--------------------", "--------------", "------------", "-----------", "----------", "---------", "----------------------------------------")
+		for _, p := range catalog {
+			if p.DeprecatedAliasOf != "" || p.Category != cat {
+				continue
+			}
+			displayName := p.Name
+			if p.Name == config.ProfileStandard {
+				displayName = "standard (default)"
+			}
+			sh := "no"
+			if p.StrictHome {
+				sh = "yes"
+			}
+			vs := "no"
+			if p.VetStrict {
+				vs = "yes"
+			}
+			_, _ = fmt.Fprintf(stdout, "  %-20s %-14s %-12s %-11s %-10s %-9s %s\n", displayName, p.EgressSummary, p.LoopbackSummary, sh, vs, p.PathSummary, p.Summary)
 		}
-		sh := "no"
-		if p.StrictHome {
-			sh = "yes"
-		}
-		vs := "no"
-		if p.VetStrict {
-			vs = "yes"
-		}
-		_, _ = fmt.Fprintf(stdout, "  %-17s %-11s %-10s %s\n", p.Name, sh, vs, p.Summary)
 	}
 	_, _ = fmt.Fprintln(stdout, "\nDeprecated aliases:")
 	for _, p := range catalog {
 		if p.DeprecatedAliasOf != "" {
-			_, _ = fmt.Fprintf(stdout, "  %-17s -> %s (%s)\n", p.Name, p.DeprecatedAliasOf, p.Summary)
+			_, _ = fmt.Fprintf(stdout, "  %-20s -> %s (%s)\n", p.Name, p.DeprecatedAliasOf, p.Summary)
 		}
 	}
-	_, _ = fmt.Fprintln(stdout, "\nRun `airlock profile show <name>` to inspect full network/filesystem rules, or `airlock explain profiles --why` for a decision guide.")
+	_, _ = fmt.Fprintln(stdout, "\nRun `airlock profile show <name>` or `airlock profile diff <a> <b>`, or `airlock explain profiles --why`.")
+	return ux.ExitSuccess
+}
+
+func runProfileDiff(args []string, stdout, stderr io.Writer) int {
+	var flagArgs, posArgs []string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+		} else {
+			posArgs = append(posArgs, a)
+		}
+	}
+	fs := flag.NewFlagSet("airlock profile diff", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Output profile diff as structured JSON")
+	quiet := fs.Bool("quiet", false, "Compact summary output")
+	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
+
+	usage := "Usage: airlock profile diff <left> <right> [--json] [-q|--quiet]\n\nCompare security posture, egress domains, and filesystem masks across two Airlock profiles."
+	if handled, code := parseFlagSet(fs, flagArgs, stdout, stderr, usage, "airlock profile diff --help"); handled {
+		return code
+	}
+	effectiveJSON := isJSONOutput(*asJSON)
+	if len(posArgs) != 2 {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_CLI_USAGE_ERROR",
+			Summary:        fmt.Sprintf("`airlock profile diff` expects two profile names (got %d)", len(posArgs)),
+			RemediationCmd: "airlock profile diff standard strict",
+			WhyOneLiner:    fmt.Sprintf("Available profiles: %s.", ux.ProfileNamesCSV()),
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, effectiveJSON, false)
+		return ux.ExitUsage
+	}
+	left, okL := profile.Lookup(posArgs[0])
+	if !okL {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_UNKNOWN_PROFILE",
+			Summary:        fmt.Sprintf("Unknown execution profile %q", posArgs[0]),
+			RemediationCmd: "airlock profile list",
+			WhyOneLiner:    fmt.Sprintf("Available profiles: %s.", ux.ProfileNamesCSV()),
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, effectiveJSON, false)
+		return ux.ExitUsage
+	}
+	right, okR := profile.Lookup(posArgs[1])
+	if !okR {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_UNKNOWN_PROFILE",
+			Summary:        fmt.Sprintf("Unknown execution profile %q", posArgs[1]),
+			RemediationCmd: "airlock profile list",
+			WhyOneLiner:    fmt.Sprintf("Available profiles: %s.", ux.ProfileNamesCSV()),
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, effectiveJSON, false)
+		return ux.ExitUsage
+	}
+
+	diff := profile.Diff(left, right)
+	if effectiveJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(diff)
+		return ux.ExitSuccess
+	}
+	if *quiet {
+		_, _ = fmt.Fprintf(stdout, "%s -> %s: identical=%t flags=%d domains=+%d/-%d\n", diff.Left, diff.Right, diff.Identical, len(diff.ChangedFlags), len(diff.AddedDomains), len(diff.RemovedDomains))
+		return ux.ExitSuccess
+	}
+	_, _ = fmt.Fprintf(stdout, "Profile Diff: %s -> %s\n", diff.Left, diff.Right)
+	if diff.Identical {
+		_, _ = fmt.Fprintln(stdout, "  No rule differences.")
+		return ux.ExitSuccess
+	}
+	for _, f := range diff.ChangedFlags {
+		_, _ = fmt.Fprintf(stdout, "  [~] %s\n", f)
+	}
+	for _, d := range diff.AddedDomains {
+		_, _ = fmt.Fprintf(stdout, "  [+] domain: %s\n", d)
+	}
+	for _, d := range diff.RemovedDomains {
+		_, _ = fmt.Fprintf(stdout, "  [-] domain: %s\n", d)
+	}
+	for _, p := range diff.AddedDenyRead {
+		_, _ = fmt.Fprintf(stdout, "  [+] deny_read: %s\n", p)
+	}
+	for _, p := range diff.RemovedDenyRead {
+		_, _ = fmt.Fprintf(stdout, "  [-] deny_read: %s\n", p)
+	}
+	for _, p := range diff.AddedDenyWrite {
+		_, _ = fmt.Fprintf(stdout, "  [+] deny_write: %s\n", p)
+	}
+	for _, p := range diff.RemovedDenyWrite {
+		_, _ = fmt.Fprintf(stdout, "  [-] deny_write: %s\n", p)
+	}
 	return ux.ExitSuccess
 }
 

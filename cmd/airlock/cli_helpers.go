@@ -30,26 +30,30 @@ func argsWantJSON(args []string) bool {
 			break
 		}
 		switch a {
-		case "--json", "-json", "--json=true", "-json=true", "--json=1", "-json=1":
+		case "--json", "-json", "-j", "--json=true", "-json=true", "-j=true", "--json=1", "-json=1", "-j=1":
 			want = true
-		case "--json=false", "-json=false", "--json=0", "-json=0":
+		case "--json=false", "-json=false", "-j=false", "--json=0", "-json=0", "-j=0":
 			want = false
 		}
 	}
 	return want
 }
 
-// argsWantWhy inspects raw argument slices for --why/-why prior to flag parsing.
+// argsWantWhy inspects raw argument slices for --why/-why/-w prior to flag parsing.
 func argsWantWhy(args []string) bool {
+	want := false
 	for _, a := range args {
 		if a == "--" {
 			break
 		}
-		if a == "--why" || a == "-why" || a == "--why=true" || a == "-why=true" {
-			return true
+		switch a {
+		case "--why", "-why", "-w", "--why=true", "-why=true", "-w=true":
+			want = true
+		case "--why=false", "-why=false", "-w=false":
+			want = false
 		}
 	}
-	return false
+	return want
 }
 
 // parseFlagSet is the unified UB-CLI-v2 flag parser shared by every Airlock subcommand.

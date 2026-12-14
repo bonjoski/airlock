@@ -247,9 +247,9 @@ func GetBuiltinProfile(name string) (*Config, error) {
 		copy(cfg.Filesystem.DenyRead, AgentDefaultDenyPaths)
 		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyRead, ".git")
 
-		// 3. Static Analysis: Argus inspection enabled
+		// 3. Static Analysis: Argus/Siren strict inspection enabled by default (--no-vet opt-out)
 		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = false
+		cfg.Vetting.Strict = true
 
 		// 4. Interactive: Non-interactive fail-closed defaults for predictable local sandboxing
 		cfg.Interactive.PromptOnUnknownDomain = false
@@ -274,6 +274,8 @@ func GetBuiltinProfile(name string) (*Config, error) {
 		cfg.Filesystem.DenyRead = make([]string, len(DevAgentDefaultDenyPaths))
 		copy(cfg.Filesystem.DenyRead, DevAgentDefaultDenyPaths)
 		cfg.Filesystem.DenyWrite = append(append([]string(nil), DevAgentDefaultDenyPaths...), ".git")
+		cfg.Vetting.Enable = true
+		cfg.Vetting.Strict = true
 		return cfg, nil
 
 	case ProfileAgent:
@@ -430,9 +432,9 @@ func GetBuiltinProfile(name string) (*Config, error) {
 		copy(cfg.Filesystem.DenyRead, MCPGatewayDefaultDenyPaths)
 		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyRead, ".git")
 
-		// 3. Static Analysis
-		cfg.Vetting.Enable = false
-		cfg.Vetting.Strict = false
+		// 3. Static Analysis: Strict pre-execution command vetting enabled by default (--no-vet opt-out)
+		cfg.Vetting.Enable = true
+		cfg.Vetting.Strict = true
 
 		// 4. Interactive: Non-interactive fail-closed defaults
 		cfg.Interactive.PromptOnUnknownDomain = false

@@ -1,12 +1,18 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
+	"github.com/bonjoski/airlock/pkg/audit"
+	"github.com/bonjoski/airlock/pkg/profile"
 	"github.com/bonjoski/airlock/pkg/ux"
+	"path/filepath"
 )
 
 func runExplain(args []string, stdout, stderr io.Writer) int {
@@ -29,15 +35,19 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("airlock explain", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "Output explanation as structured JSON")
 	showWhy := fs.Bool("why", false, "Expand deep-dive rationale and references")
+	last := fs.Bool("last", false, "Inspect latest denial/block from ~/.airlock/audit.log and suggest remediation")
 	quiet := fs.Bool("quiet", false, "Suppress non-essential output")
 	fs.BoolVar(quiet, "q", false, "Shorthand for --quiet")
 
-	usage := fmt.Sprintf("Usage: airlock explain [%s] [--why] [--json]\n\nCalm progressive-disclosure explanations of Airlock confinement rules, profiles, and flags.", strings.Join(ux.ExplainTopics, "|"))
+	usage := fmt.Sprintf("Usage: airlock explain [%s|--last] [--why] [--json]\n\nCalm progressive-disclosure explanations of Airlock confinement rules, profiles, and flags.", strings.Join(ux.ExplainTopics, "|"))
 	if handled, code := parseFlagSet(fs, flagArgs, stdout, stderr, usage, "airlock explain --help"); handled {
 		return code
 	}
 
 	effectiveJSON := isJSONOutput(*asJSON)
+	if *last {
+		return runExplainLast(stdout, stderr, effectiveJSON, *showWhy, *quiet)
+	}
 
 	topic := "sandbox"
 	if len(posArgs) > 0 {
@@ -176,6 +186,215 @@ func runExplain(args []string, stdout, stderr io.Writer) int {
 
 	if err := entry.Render(stdout, effectiveJSON, *showWhy); err != nil {
 		return ux.ExitError
+	}
+	return ux.ExitSuccess
+}
+
+const maxExplainAuditTailBytes int64 = 1 << 20 // 1 MiB bounded tail scan
+
+func runExplainLast(stdout, stderr io.Writer, asJSON, showWhy, quiet bool) int {
+	logPath, err := audit.DefaultAuditLogPath()
+	if err != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_AUDIT_PATH_ERROR",
+			Summary:        fmt.Sprintf("Cannot locate audit log: %v", err),
+			RemediationCmd: "airlock doctor",
+			WhyOneLiner:    "Verify HOME is set to a writable user home directory.",
+			ExitCode:       ux.ExitError,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return ux.ExitError
+	}
+	parentDir := filepath.Dir(logPath)
+	baseName := filepath.Base(logPath)
+	pfi, pErr := os.Lstat(parentDir)
+	if pErr != nil && !os.IsNotExist(pErr) {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_UNSAFE_AUDIT_LOG",
+			Summary:        fmt.Sprintf("Cannot inspect audit directory %s: %v", parentDir, pErr),
+			RemediationCmd: "airlock doctor",
+			WhyOneLiner:    "Verify ~/.airlock is a non-symlink 0700 directory.",
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return ux.ExitUsage
+	}
+	if pErr == nil && (pfi.Mode()&os.ModeSymlink != 0 || !pfi.IsDir()) {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_UNSAFE_AUDIT_LOG",
+			Summary:        fmt.Sprintf("Refusing symlink or non-directory audit parent %s", parentDir),
+			RemediationCmd: fmt.Sprintf("rm -f %q", parentDir),
+			WhyOneLiner:    "Symlinked ~/.airlock directories could redirect audit reads to arbitrary files.",
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return ux.ExitUsage
+	}
+	if os.IsNotExist(pErr) {
+		msg := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_EXPLAIN_NO_DENIALS",
+			Summary:        fmt.Sprintf("No recent sandbox denials found (%s does not exist yet)", logPath),
+			RemediationCmd: "airlock audit list",
+			WhyOneLiner:    "Run a sandboxed command first or inspect `airlock explain sandbox --why`.",
+			ExitCode:       ux.ExitSuccess,
+		}
+		_ = msg.Render(stdout, asJSON, showWhy)
+		return ux.ExitSuccess
+	}
+
+	root, openRootErr := os.OpenRoot(parentDir)
+	if openRootErr != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_AUDIT_READ_ERROR",
+			Summary:        fmt.Sprintf("Failed to open audit directory %s: %v", parentDir, openRootErr),
+			RemediationCmd: "airlock doctor",
+			WhyOneLiner:    "Check directory ownership/permissions (0700) on ~/.airlock.",
+			ExitCode:       ux.ExitError,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return ux.ExitError
+	}
+	defer func() { _ = root.Close() }()
+
+	fi, lErr := root.Lstat(baseName)
+	if os.IsNotExist(lErr) {
+		msg := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_EXPLAIN_NO_DENIALS",
+			Summary:        fmt.Sprintf("No recent sandbox denials found (%s does not exist yet)", logPath),
+			RemediationCmd: "airlock audit list",
+			WhyOneLiner:    "Run a sandboxed command first or inspect `airlock explain sandbox --why`.",
+			ExitCode:       ux.ExitSuccess,
+		}
+		_ = msg.Render(stdout, asJSON, showWhy)
+		return ux.ExitSuccess
+	}
+	if lErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_UNSAFE_AUDIT_LOG",
+			Summary:        fmt.Sprintf("Refusing symlink or non-regular audit log at %s", logPath),
+			RemediationCmd: fmt.Sprintf("rm -f %q", logPath),
+			WhyOneLiner:    "Symlinked audit logs could redirect tail reads to arbitrary files.",
+			ExitCode:       ux.ExitUsage,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return ux.ExitUsage
+	}
+
+	f, oErr := root.Open(baseName)
+	if oErr != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_AUDIT_READ_ERROR",
+			Summary:        fmt.Sprintf("Failed to read audit log %s: %v", logPath, oErr),
+			RemediationCmd: "airlock doctor",
+			WhyOneLiner:    "Check file ownership/permissions (0600) on ~/.airlock/audit.log.",
+			ExitCode:       ux.ExitError,
+		}
+		_ = ffe.Render(stderr, asJSON, showWhy)
+		return ux.ExitError
+	}
+	defer func() { _ = f.Close() }()
+
+	if fi.Size() > maxExplainAuditTailBytes {
+		_, _ = f.Seek(fi.Size()-maxExplainAuditTailBytes, io.SeekStart)
+	}
+	raw, rErr := io.ReadAll(io.LimitReader(f, maxExplainAuditTailBytes))
+	if rErr != nil {
+		return ux.ExitError
+	}
+
+	lines := bytes.Split(raw, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		var rec struct {
+			Timestamp string `json:"timestamp"`
+			Type      string `json:"type"`
+			Command   string `json:"command"`
+			ExitCode  int    `json:"exit_code"`
+			Host      string `json:"host"`
+			Domain    string `json:"domain"`
+			Action    string `json:"action"`
+			Reason    string `json:"reason"`
+			Category  string `json:"category"`
+			Details   string `json:"details"`
+		}
+		if json.Unmarshal(line, &rec) != nil {
+			continue
+		}
+		var ffe *ux.FixForwardError
+		switch {
+		case (rec.Type == string(audit.EventNetworkEgress) || rec.Type == string(audit.EventDNSQuery)) && strings.EqualFold(rec.Action, "DENY"):
+			target := rec.Host
+			if target == "" {
+				target = rec.Domain
+			}
+			safeTarget := "<host>"
+			if ux.ValidateRemediationToken(target) && profile.ValidateEgressAllowlist([]string{target}) == nil {
+				safeTarget = target
+			}
+			ffe = &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_EXPLAIN_LAST_EGRESS_DENIED",
+				Summary:        fmt.Sprintf("Last egress denial (%s): blocked %q (%s)", rec.Timestamp, target, rec.Reason),
+				RemediationCmd: fmt.Sprintf("airlock run --allow-egress %s -- <command>", safeTarget),
+				WhyOneLiner:    "Unlisted outbound hosts are denied by default; add explicit FQDNs with --allow-egress or --egress-preset.",
+				DeepWhy:        fmt.Sprintf("Inspect full network rules via `airlock profile show standard` or preview with `airlock run --allow-egress %s --dry-run -- true`.", safeTarget),
+				ExitCode:       ux.ExitSuccess,
+			}
+		case rec.Type == string(audit.EventExecution) && rec.ExitCode == ux.ExitSandboxDenied:
+			safeCmd := "<command>"
+			cmdBase := filepath.Base(rec.Command)
+			if cmdBase != "." && cmdBase != "/" && ux.ValidateRemediationToken(cmdBase) {
+				safeCmd = cmdBase
+			}
+			ffe = &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_EXPLAIN_LAST_SANDBOX_DENIED",
+				Summary:        fmt.Sprintf("Last sandbox denial (%s): %q exited %d (EPERM/EACCES)", rec.Timestamp, rec.Command, rec.ExitCode),
+				RemediationCmd: "airlock run --dry-run -- <command>",
+				WhyOneLiner:    "Kernel Seatbelt/Landlock blocked access outside workspace; add minimal `filesystem.allow_read` in airlock.yaml if legitimately needed.",
+				DeepWhy:        fmt.Sprintf("Snippet for airlock.yaml:\n  filesystem:\n    allow_read:\n      - /path/needed/by/%s", safeCmd),
+				ExitCode:       ux.ExitSuccess,
+			}
+		case rec.Type == string(audit.EventSecurityViolation):
+			ffe = &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_EXPLAIN_LAST_VIOLATION",
+				Summary:        fmt.Sprintf("Last security violation (%s): [%s] %s", rec.Timestamp, rec.Category, rec.Details),
+				RemediationCmd: "airlock doctor",
+				WhyOneLiner:    "Airlock quarantined a boundary or secret violation fail-closed.",
+				ExitCode:       ux.ExitSuccess,
+			}
+		}
+		if ffe != nil {
+			if quiet && !asJSON {
+				return ux.ExitSuccess
+			}
+			_ = ffe.Render(stdout, asJSON, showWhy)
+			return ux.ExitSuccess
+		}
+	}
+
+	none := &ux.FixForwardError{
+		Tool:           "airlock",
+		Code:           "AIRLOCK_EXPLAIN_NO_DENIALS",
+		Summary:        "No recent sandbox denials found in ~/.airlock/audit.log",
+		RemediationCmd: "airlock audit list",
+		WhyOneLiner:    "Recent executions completed without blocked egress or exit-126 denials.",
+		ExitCode:       ux.ExitSuccess,
+	}
+	if !quiet || asJSON {
+		_ = none.Render(stdout, asJSON, showWhy)
 	}
 	return ux.ExitSuccess
 }

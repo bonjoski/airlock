@@ -13,9 +13,9 @@
 ## CLI Command Registry
 - `airlock doctor [--json] [--all] [--only-issues] [--strict-posture] [--why] [--quiet] [--fix] [--ai] [--workspace <path>]`: Probe kernel sandbox readiness, caches (`npm`/`pnpm`/`pip`/`uv`/`cargo`/`go`/`swift`), shims, and `$HOME` posture (compact JSON with tri-state `posture_status`, `ephemeral_home`, and `skipped_ids`).
 - `airlock init [--type <node|python|rust|go|swift|agent|general>] [--output <path>] [--force] [--json] [--quiet]`: Generate a project-tailored `airlock.yaml` policy file.
-- `airlock explain [sandbox|shims|seatbelt|landlock|ssh|worktree|profiles|strict-home|egress] [--why] [--json]`: Calm progressive-disclosure explanations (`exit 0`, zero warning chrome).
-- `airlock run [flags] -- <command> [args...]` (alias: `exec`): Execute a command under kernel confinement. Supports `--profile`, `--strict-home`, `--airgap`, `--allow-egress`, `--dry-run`, `--config`, `--json`, `--why`, `--quiet`.
-- `airlock profile [list|show <name>] [--json] [--quiet]` (alias: `profiles`): List built-in profiles or inspect full network/filesystem/vetting rules for a profile.
+- `airlock explain [sandbox|shims|seatbelt|landlock|ssh|worktree|profiles|strict-home|egress|--last] [--why] [--json]`: Calm progressive-disclosure explanations or latest `~/.airlock/audit.log` denial remediation (`exit 0`).
+- `airlock run [flags] -- <command> [args...]` (alias: `exec`): Execute a command under kernel confinement. Supports `-p`/`--profile`, `--strict-home`, `--airgap`, `--allow-egress`, `--egress-preset <node|python|rust|go|swift>`, `--no-vet`, `-n`/`--dry-run`, `--config`, `-j`/`--json`, `-w`/`--why`, `-q`/`--quiet`.
+- `airlock profile [list|show <name>|diff <a> <b>] [--json] [--quiet]` (alias: `profiles`): List grouped execution profiles, inspect rules, or diff two profiles.
 - `airlock vet [--strict] [--dir <path>] [--profile <name>] [--config <path>] [--sbpl <path>] [--json] [--why] [-- <command>]`: Run Argus supply-chain inspection and Siren hard-boundary profile linting (exits `30` on findings).
 - `airlock policy <manifest|validate> [--json|--stdin]`: Emit Airlock's canonical PPMS v1 policy manifest JSON or validate EPVP v1 policy blocks fail-closed via stdin.
 - `airlock audit [list|tail|stats|export|prune] [flags]`: Query (`audit list --limit 20`), stream (`audit tail`), aggregate (`audit stats`), export (`audit export`), or prune (`audit prune --older-than 30d`) `~/.airlock/audit.log`.
@@ -52,12 +52,14 @@ Autonomous AI agents SHOULD freely run `airlock doctor`, `airlock profile list/s
 Autonomous AI agents MUST NOT invoke the following privilege-expanding operations without explicit human operator approval:
 - `--net`: Direct external network escape hatch bypassing the egress proxy.
 - `--allow-egress`: Expanding allowed external API/registry hostnames (deprecated alias: `--allow-domain`).
+- `--egress-preset`: Expanding allowed outbound hosts via polyglot CDN/registry presets (`node`, `python`, `rust`, `go`, `swift`).
+- `--no-vet`: Explicitly disabling default pre-execution command vetting (refused on `untrusted-agent` and `strict`).
 - `--lease-secret`: Requesting dynamic credential leases from Locksmith.
 - `shim install`: Modifying host `$PATH` / `~/.airlock/bin` workstation shims.
 
 ## Key Files & Paths
 - Audit Log: `~/.airlock/audit.log`
-- Configuration: `airlock.yaml` / `.airlock.yaml`
+- Configuration: `airlock.yaml` > `.airlock.yaml` (precedence order)
 - Documentation: `README.md`, `AGENTS.md`, `docs/use-cases/`
 
 ## Paved-Road Integration (`UB-CLI-v2`, Opaque Leases & `BLPR-v1`)

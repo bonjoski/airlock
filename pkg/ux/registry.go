@@ -100,6 +100,8 @@ var ExplainTopics = []string{
 var HumanOnlyBoundaries = []string{
 	"--net",
 	"--allow-egress",
+	"--egress-preset",
+	"--no-vet",
 	"--lease-secret",
 	"shim install",
 }
@@ -132,8 +134,8 @@ func CommandRegistry() []CommandSpec {
 		{
 			Name:    "explain",
 			Group:   GroupStartHere,
-			Usage:   "airlock explain [sandbox|shims|seatbelt|landlock|ssh|worktree|profiles|strict-home|egress] [--why] [--json]",
-			Summary: "Calm progressive-disclosure explanations of sandbox boundaries and profiles",
+			Usage:   "airlock explain [sandbox|shims|seatbelt|landlock|ssh|worktree|profiles|strict-home|egress|--last] [--why] [--json]",
+			Summary: "Calm progressive-disclosure explanations of sandbox boundaries, profiles, or --last denial",
 		},
 		{
 			Name:    "run",
@@ -146,9 +148,9 @@ func CommandRegistry() []CommandSpec {
 			Name:        "profile",
 			Aliases:     []string{"profiles"},
 			Group:       GroupRunAndSandbox,
-			Usage:       "airlock profile [list|show <name>] [--json] [--quiet]",
-			Summary:     "List built-in execution profiles or inspect full policy rules for a profile",
-			Subcommands: []string{"list", "show"},
+			Usage:       "airlock profile [list|show <name>|diff <a> <b>] [--json] [--quiet]",
+			Summary:     "List built-in execution profiles, inspect policy rules, or diff two profiles",
+			Subcommands: []string{"list", "show", "diff"},
 		},
 		{
 			Name:        "shim",
@@ -217,14 +219,15 @@ func CommandRegistry() []CommandSpec {
 func RunFlags() []FlagSpec {
 	return []FlagSpec{
 		// Core flags shown in default `airlock --help`
-		{Name: "profile", Arg: "<name>", Summary: fmt.Sprintf("Execution profile (%s)", ProfileNamesCSV())},
+		{Name: "profile", Short: "p", Arg: "<name>", Summary: fmt.Sprintf("Execution profile (%s)", ProfileNamesCSV())},
 		{Name: "strict-home", Summary: "Flip macOS Seatbelt $HOME from denylist to default-deny allowlist"},
 		{Name: "airgap", Summary: "Total offline kernel isolation (denies all outbound network traffic)"},
 		{Name: "allow-egress", Arg: "<hosts>", Summary: "Comma-separated declared API/registry hostnames (rejects wildcards/RFC1918/IMDS on untrusted-agent)", HumanOnly: true},
-		{Name: "dry-run", Summary: "Preview compiled SBPL/Landlock policy, mounts, and scrubbed env keys (zero execs, zero leases)"},
-		{Name: "config", Arg: "<path>", Summary: "Path to custom airlock.yaml declarative policy file"},
-		{Name: "json", Summary: "Emit structured JSON output (or UB-CLI-v2 FixForwardError JSON on errors)"},
-		{Name: "why", Summary: "Progressive disclosure: expand confinement rationale and remediation guidance"},
+		{Name: "egress-preset", Arg: "<presets>", Summary: "Polyglot CDN presets (node, python, rust, go, swift)", HumanOnly: true},
+		{Name: "dry-run", Short: "n", Summary: "Preview compiled SBPL/Landlock policy, mounts, and scrubbed env keys (zero execs, zero leases)"},
+		{Name: "config", Arg: "<path>", Summary: "Path to declarative airlock.yaml policy file (airlock.yaml > .airlock.yaml)"},
+		{Name: "json", Short: "j", Summary: "Emit structured JSON output (or UB-CLI-v2 FixForwardError JSON on errors)"},
+		{Name: "why", Short: "w", Summary: "Progressive disclosure: expand confinement rationale and remediation guidance"},
 
 		// Advanced flags shown with `airlock --help --all`
 		{Name: "net", Summary: "Permit direct external outbound networking (development escape hatch; human-approved only)", Advanced: true, HumanOnly: true},
@@ -233,6 +236,7 @@ func RunFlags() []FlagSpec {
 		{Name: "keep-env", Arg: "<vars>", Summary: "Comma-separated list of host environment variable keys to preserve", Advanced: true},
 		{Name: "vet", Summary: "Enable Argus pre-execution static analysis inspection", Advanced: true},
 		{Name: "vet-strict", Summary: "Fail closed / block execution on High or Critical security findings (exit 30)", Advanced: true},
+		{Name: "no-vet", Summary: "Explicitly disable default pre-execution command vetting", Advanced: true, HumanOnly: true},
 		{Name: "argus", Arg: "<path>", Summary: "Path to external argus binary analyzer", Advanced: true},
 		{Name: "vetpkg", Arg: "<path>", Summary: "Deprecated alias for --argus", Advanced: true, Deprecated: true},
 		{Name: "microvm", Summary: "Tier 2 confinement via Aegisbox hypervisor MicroVM", Advanced: true},

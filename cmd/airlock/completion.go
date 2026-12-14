@@ -79,8 +79,8 @@ _airlock() {
       ;;
     profile|profiles)
       if (( CURRENT == 3 )); then
-        _values 'action' list show
-      elif [[ "$words[3]" == "show" ]]; then
+        _values 'action' list show diff
+      elif [[ "$words[3]" == "show" || "$words[3]" == "diff" ]]; then
         _values 'profile' $profiles
       fi
       ;;
@@ -131,8 +131,8 @@ _airlock_completions() {
       ;;
     profile|profiles)
       if [[ ${COMP_CWORD} -eq 2 ]]; then
-        COMPREPLY=( $(compgen -W "list show" -- "${cur}") )
-      elif [[ "${COMP_WORDS[2]}" == "show" ]]; then
+        COMPREPLY=( $(compgen -W "list show diff" -- "${cur}") )
+      elif [[ "${COMP_WORDS[2]}" == "show" || "${COMP_WORDS[2]}" == "diff" ]]; then
         COMPREPLY=( $(compgen -W "${profiles}" -- "${cur}") )
       fi
       ;;
@@ -165,7 +165,7 @@ complete -F _airlock_completions airlock
 		}
 		for _, p := range profileNames {
 			_, _ = fmt.Fprintf(stdout, "complete -c airlock -n '__fish_seen_subcommand_from run exec' -l profile -xa '%s'\n", p)
-			_, _ = fmt.Fprintf(stdout, "complete -c airlock -n '__fish_seen_subcommand_from profile profiles; and __fish_seen_subcommand_from show' -xa '%s'\n", p)
+			_, _ = fmt.Fprintf(stdout, "complete -c airlock -n '__fish_seen_subcommand_from profile profiles; and __fish_seen_subcommand_from show diff' -xa '%s'\n", p)
 		}
 		for _, topic := range ux.ExplainTopics {
 			_, _ = fmt.Fprintf(stdout, "complete -c airlock -n '__fish_seen_subcommand_from explain' -xa '%s'\n", topic)

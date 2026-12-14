@@ -23,8 +23,14 @@ brew tap bonjoski/tap && brew install airlock
 airlock doctor
 
 # 3. Preview or run any package install / coding agent inside sub-15ms kernel confinement
+# Default `standard` permits curated registries with strict pre-exec vetting (`--no-vet` opts out);
+# add `--profile strict` to flip $HOME to default-deny allowlist mode (`--egress-preset node,go` adds CDN mirrors).
 airlock run --profile strict --dry-run -- npm test
 airlock run -- npm install
+
+# 4. Inspect or compare profiles, or explain the most recent sandbox denial
+airlock profile list && airlock profile diff standard strict
+airlock explain --last --why
 ```
 
 ### 📚 Use-Case Guide Index ([`docs/use-cases/`](docs/use-cases/README.md))
