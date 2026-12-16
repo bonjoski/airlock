@@ -1,0 +1,5 @@
+controls:
+  - match: Redactor.FailClosedWireGuard
+    badge: secret_redaction
+  - match: Redactor.Redact
+    badge: secret_redaction
