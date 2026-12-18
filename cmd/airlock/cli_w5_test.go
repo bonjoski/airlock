@@ -120,6 +120,7 @@ func TestW5_VersionProfileListDiffAndPresets(t *testing.T) {
 func TestW5_ExplainLastAuditLogAndSymlinkGuard(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	airlockDir := filepath.Join(home, ".airlock")
 	if err := os.MkdirAll(airlockDir, 0700); err != nil {
 		t.Fatal(err)
