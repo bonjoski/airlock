@@ -76,16 +76,13 @@ func parseFlagSet(fs *flag.FlagSet, args []string, stdout, stderr io.Writer, usa
 	return true, ux.ExitUsage
 }
 
-// splitFlagAndCmdArgs splits arguments into flag args and target command args.
-// Explicit "--" is always authoritative. Without "--", value-taking flags registered
-// in fs consume their following token before the first positional command token begins.
+// splitFlagAndCmdArgs splits arguments into leading Airlock flag args and target command args.
+// Scanning proceeds strictly left-to-right:
+//   - An explicit "--" encountered before any positional token terminates Airlock flags and is consumed.
+//   - The first positional token (non-flag or "-") immediately ends flag scanning so the entire
+//     remainder of argv (including any wrapped command's own "--") is forwarded verbatim.
+//   - Value-taking flags registered in fs consume their following token unless it is "--".
 func splitFlagAndCmdArgs(args []string, fs *flag.FlagSet) (flagArgs []string, cmdArgs []string) {
-	for i, arg := range args {
-		if arg == "--" {
-			return args[:i], args[i+1:]
-		}
-	}
-
 	type boolFlagger interface {
 		IsBoolFlag() bool
 	}
@@ -93,6 +90,9 @@ func splitFlagAndCmdArgs(args []string, fs *flag.FlagSet) (flagArgs []string, cm
 	i := 0
 	for i < len(args) {
 		arg := args[i]
+		if arg == "--" {
+			return args[:i], args[i+1:]
+		}
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
 			return args[:i], args[i:]
 		}
@@ -111,8 +111,8 @@ func splitFlagAndCmdArgs(args []string, fs *flag.FlagSet) (flagArgs []string, cm
 				i++
 				continue
 			}
-			// Flag takes a value: consume next token if available
-			if i+1 < len(args) {
+			// Flag takes a value: consume next token if available (do not swallow "--")
+			if i+1 < len(args) && args[i+1] != "--" {
 				i += 2
 				continue
 			}

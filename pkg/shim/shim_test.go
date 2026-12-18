@@ -145,3 +145,11 @@ func TestShim_RecursionBypassExecution(t *testing.T) {
 		t.Errorf("Expected real npm to be executed avoiding recursion, got: %s", string(out))
 	}
 }
+
+func TestShim_GenerateScriptUsesDoubleDashSeparator(t *testing.T) {
+	script := generateShimScript("go")
+	const want = "exec airlock run -- \"$TOOL\" \"$@\""
+	if !strings.Contains(script, want) {
+		t.Errorf("expected generated POSIX shim to contain %q, got:\n%s", want, script)
+	}
+}

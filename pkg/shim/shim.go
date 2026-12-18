@@ -255,7 +255,7 @@ func generateShimScript(tool string) string {
 	sb.WriteString("    exit 127\n")
 	sb.WriteString("fi\n\n")
 	sb.WriteString("# 2. Forward execution to airlock supervisor\n")
-	sb.WriteString("exec airlock \"$TOOL\" \"$@\"\n")
+	sb.WriteString("exec airlock run -- \"$TOOL\" \"$@\"\n")
 	return sb.String()
 }
 
