@@ -264,7 +264,7 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 	headSHA := resolveWorktreeHeadSHA(params.WorkspaceRoot)
 	ver := strings.TrimSpace(version.Version)
 	if ver == "" {
-		ver = "0.13.9"
+		ver = "0.13.10"
 	}
 
 	buildStatement := func(proven bool, sigMode string) ([]byte, error) {
