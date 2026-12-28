@@ -298,3 +298,42 @@ func TestGetBuiltinProfile_UntrustedAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestGetBuiltinProfile_SkillInstall(t *testing.T) {
+	for _, name := range []string{ProfileSkillInstall, "skill_install"} {
+		cfg, err := GetBuiltinProfile(name)
+		if err != nil {
+			t.Fatalf("expected profile %q to load, got error: %v", name, err)
+		}
+		if cfg.Mode != ModeStrict {
+			t.Fatalf("expected ModeStrict, got %s", cfg.Mode)
+		}
+		if !cfg.Network.Airgap {
+			t.Fatalf("skill-install must default to egress-blocked WAN=DENY (Airgap=true)")
+		}
+		if !cfg.Network.AntiLoopback {
+			t.Fatalf("skill-install must enforce anti-loopback")
+		}
+		if !cfg.Filesystem.StrictHome {
+			t.Fatalf("skill-install must enforce strict_home=true")
+		}
+		if !cfg.Vetting.Enable || !cfg.Vetting.Strict {
+			t.Fatalf("skill-install must enforce strict pre-execution vetting")
+		}
+		if len(cfg.Network.AllowDomains) != 0 {
+			t.Fatalf("skill-install must have zero default allow_domains, got %v", cfg.Network.AllowDomains)
+		}
+		for _, req := range []string{"~/.ssh", "~/.locksmith", "~/.aws", "~/.bashrc", "~/.zshrc", "~/Library/LaunchAgents", "/etc/crontab", "/var/run/docker.sock"} {
+			found := false
+			for _, p := range cfg.Filesystem.DenyRead {
+				if p == req {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("skill-install missing required deny path %q", req)
+			}
+		}
+	}
+}

@@ -707,16 +707,18 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	isUntrustedAgent := strings.EqualFold(profileName, config.ProfileUntrustedAgent) || strings.EqualFold(profileName, "untrusted_agent")
+	isUntrustedAgent := config.IsUntrustedAgentProfile(profileName)
+	isSkillInstall := config.IsSkillInstallProfile(profileName)
+	isUntrustedOrSkill := isUntrustedAgent || isSkillInstall
 	isStrictProfile := strings.EqualFold(profileName, config.ProfileStrict)
 	isMCPProfile := strings.EqualFold(profileName, config.ProfileMCP) || strings.EqualFold(profileName, "mcp-wrap") || strings.EqualFold(profileName, "mcp_wrap")
 
 	if noVet {
-		if isUntrustedAgent || isStrictProfile || fopts.vetEnabled || fopts.vetStrict {
+		if isUntrustedOrSkill || isStrictProfile || fopts.vetEnabled || fopts.vetStrict {
 			ffe := &ux.FixForwardError{
 				Tool:           "airlock",
 				Code:           "AIRLOCK_NO_VET_FORBIDDEN",
-				Summary:        "--no-vet cannot be combined with mandatory-vet profiles (`untrusted-agent`, `strict`) or `--vet`/`--vet-strict`",
+				Summary:        "--no-vet cannot be combined with mandatory-vet profiles (`untrusted-agent`, `skill-install`, `strict`) or `--vet`/`--vet-strict`",
 				RemediationCmd: "airlock run --profile strict --dry-run -- <cmd>",
 				WhyOneLiner:    "Mandatory confinement profiles enforce pre-execution command vetting fail-closed.",
 				ExitCode:       ux.ExitUsage,
@@ -799,14 +801,36 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 		allowedLoopbackPorts = append(allowedLoopbackPorts, int(ap.Port()))
 	}
 
-	if isUntrustedAgent {
+	if isSkillInstall {
+		strictHome = true
+		antiLoopback = true
+		if allowDirectNet || allowEgress != "" || allowDomains != "" || keylessProxy != "" {
+			ffe := &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_SKILL_INSTALL_EGRESS_FORBIDDEN",
+				Summary:        "Network egress flags (--net, --allow-egress, --allow-domain, --keyless-proxy) are forbidden under --profile skill-install",
+				RemediationCmd: "airlock run --profile skill-install -- <cmd>",
+				WhyOneLiner:    "The skill-install profile is strictly egress-blocked (WAN=DENY) to prevent stolen credentials or payloads from leaving the workstation.",
+				DeepWhy:        "Run skill-install offline after staging files (`airlock run --profile skill-install -- <cmd>`). If a trusted agent runtime requires declared public LLM API access, use `--profile untrusted-agent --allow-egress <fqdn>` instead.",
+				References:     []string{"RFC-2026-12-23-104", "OWASP-LLM06"},
+				ExitCode:       ux.ExitUsage,
+			}
+			_ = ffe.Render(stderr, effectiveJSON, showWhy)
+			return ux.ExitUsage
+		}
+		airgap = true
+		allowDirectNet = false
+		extraDomains = nil
+		egressHosts = nil
+		validatedKeylessProxy = ""
+	} else if isUntrustedOrSkill {
 		strictHome = true
 		if allowDirectNet {
 			ffe := &ux.FixForwardError{
 				Tool:           "airlock",
 				Code:           "AIRLOCK_UNTRUSTED_DIRECT_NET_FORBIDDEN",
-				Summary:        "Direct unrestricted networking (--net) is forbidden under --profile untrusted-agent",
-				RemediationCmd: "airlock run --profile untrusted-agent --allow-egress api.anthropic.com -- <cmd>",
+				Summary:        fmt.Sprintf("Direct unrestricted networking (--net) is forbidden under --profile %s", profileName),
+				RemediationCmd: fmt.Sprintf("airlock run --profile %s --allow-egress api.anthropic.com -- <cmd>", profileName),
 				WhyOneLiner:    "Untrusted agent frameworks must declare explicit API egress hosts or a loopback keyless proxy.",
 				DeepWhy:        "The untrusted-agent profile enforces WAN=DENY by default and prohibits raw unrestricted outbound sockets so third-party frameworks cannot exfiltrate workspace code or credentials.",
 				References:     []string{"RFC-2026-11-27-70", "OWASP-LLM06"},

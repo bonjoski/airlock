@@ -293,7 +293,9 @@ func loadVetConfigs(workspaceRoot, explicitConfigPath, profileName string) (rawC
 		if loadErr != nil {
 			return nil, nil, loadErr
 		}
-		if effectiveCfg != nil {
+		if config.IsUntrustedWorkspaceConfigPath(cfgFile, workspaceRoot) {
+			effectiveCfg, _ = config.AttenuateWorkspaceConfig(effectiveCfg, sanitized, workspaceRoot)
+		} else if effectiveCfg != nil {
 			effectiveCfg = config.MergeProfiles(effectiveCfg, sanitized)
 		} else {
 			effectiveCfg = sanitized
@@ -381,6 +383,10 @@ func loadOrCompileProfile(workspaceRoot, sbplPath, profileName string, cfg *conf
 		return profile.GenerateUntrustedAgentSeatbelt(params, profile.UntrustedAgentConfig{
 			WorkDir:          workspaceRoot,
 			AllowEgressHosts: cfg.Network.AllowDomains,
+		})
+	case "skill-install", "skill_install":
+		return profile.GenerateSkillInstallSeatbelt(params, profile.UntrustedAgentConfig{
+			WorkDir: workspaceRoot,
 		})
 	case "dev-agent", "dev_agent":
 		return profile.GenerateDevAgentSeatbelt(params)

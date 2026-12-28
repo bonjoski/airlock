@@ -70,12 +70,37 @@ func TestW5_VersionProfileListDiffAndPresets(t *testing.T) {
 		t.Errorf("expected default airlock run to enable vet_strict:\n%s", out.String())
 	}
 
-	// --no-vet refuses untrusted-agent & strict fail-closed (exit 2)
-	for _, lockedProf := range []string{"untrusted-agent", "strict"} {
+	// --no-vet refuses untrusted-agent, skill-install & strict fail-closed (exit 2)
+	for _, lockedProf := range []string{"untrusted-agent", "skill-install", "strict"} {
 		out.Reset()
 		errBuf.Reset()
 		if rc := runExec([]string{"--profile", lockedProf, "--no-vet", "--dry-run", "--", "true"}, &out, &errBuf); rc != ux.ExitUsage {
 			t.Errorf("--no-vet on %s rc=%d, want %d", lockedProf, rc, ux.ExitUsage)
+		}
+	}
+
+	// skill-install defaults to airgap=true, strict_home=true, vet_strict=true, and refuses --net & --egress-preset fail-closed
+	out.Reset()
+	errBuf.Reset()
+	if rc := runExec([]string{"--profile", "skill-install", "--dry-run", "--json", "--", "true"}, &out, &errBuf); rc != ux.ExitSuccess {
+		t.Fatalf("skill-install --dry-run failed rc=%d stderr=%s", rc, errBuf.String())
+	}
+	for _, want := range []string{`"profile": "skill-install"`, `"airgap": true`, `"strict_home": true`, `"vet_strict": true`} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("skill-install dry-run JSON missing %s:\n%s", want, out.String())
+		}
+	}
+	for _, badArgs := range [][]string{
+		{"--profile", "skill-install", "--net", "--dry-run", "--", "true"},
+		{"--profile", "skill-install", "--egress-preset", "node", "--dry-run", "--", "true"},
+		{"--profile", "skill-install", "--allow-egress", "example.com", "--dry-run", "--", "true"},
+		{"--profile", "skill-install", "--allow-domain", "example.com", "--dry-run", "--", "true"},
+		{"--profile", "skill-install", "--keyless-proxy", "127.0.0.1:8443", "--dry-run", "--", "true"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if rc := runExec(badArgs, &out, &errBuf); rc != ux.ExitUsage {
+			t.Errorf("skill-install %v rc=%d, want %d", badArgs, rc, ux.ExitUsage)
 		}
 	}
 

@@ -146,6 +146,9 @@ const profileTemplate = `;; Airlock Hardened Confinement Policy
 (deny file-read*
   (subpath "{{.UserHome}}"){{if .UserHomeData}}
   (subpath "{{.UserHomeData}}"){{end}})
+(deny file-link
+  (subpath "{{.UserHome}}"){{if .UserHomeData}}
+  (subpath "{{.UserHomeData}}"){{end}})
 (allow file-read-metadata
   (literal "{{.UserHome}}"){{if .UserHomeData}}
   (literal "{{.UserHomeData}}"){{end}}{{range .StrictHomeMetadataAncestors}}
@@ -702,7 +705,7 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		}
 		return c == t || strings.HasPrefix(t, c+"/")
 	}
-	isUntrustedProfile := strings.EqualFold(p.Profile, "untrusted-agent") || strings.EqualFold(p.Profile, "untrusted_agent")
+	isUntrustedProfile := config.IsUntrustedOrSkillInstallProfile(p.Profile)
 	// Unified deny list covering host credentials, IDE/browser stores, Docker sockets, user denies,
 	// and macOS host persistence directories (LaunchAgents/LaunchDaemons/Application Scripts).
 	effectiveDenies := append([]string(nil), landlock.DevAgentDefaultDenyPaths...)
@@ -833,8 +836,7 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		strings.EqualFold(p.Profile, "anti_loopback") ||
 		strings.EqualFold(p.Profile, "dev-agent") ||
 		strings.EqualFold(p.Profile, "dev_agent") ||
-		strings.EqualFold(p.Profile, "untrusted-agent") ||
-		strings.EqualFold(p.Profile, "untrusted_agent") ||
+		config.IsUntrustedOrSkillInstallProfile(p.Profile) ||
 		strings.EqualFold(p.Profile, "mcp-gateway") ||
 		strings.EqualFold(p.Profile, "mcp_gateway") ||
 		strings.EqualFold(p.Profile, "agent") ||
@@ -842,8 +844,8 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 		p.AntiLoopback = true
 	}
 
-	// Default-deny $HOME (--strict-home) is enabled by default for untrusted-agent and strict profiles (RFC-2026-11-28-72 / RFC-2026-11-30-76).
-	isUntrusted := strings.EqualFold(p.Profile, "untrusted-agent") || strings.EqualFold(p.Profile, "untrusted_agent")
+	// Default-deny $HOME (--strict-home) is enabled by default for untrusted-agent, skill-install, and strict profiles (RFC-2026-11-28-72 / RFC-2026-11-30-76 / RFC-2026-12-23-104).
+	isUntrusted := config.IsUntrustedOrSkillInstallProfile(p.Profile)
 	if isUntrusted || strings.EqualFold(p.Profile, "strict") {
 		p.StrictHome = true
 	}
@@ -946,7 +948,7 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 
 	selectedTemplate := profileTemplate
 	if strings.EqualFold(p.Profile, "dev-agent") || strings.EqualFold(p.Profile, "dev_agent") ||
-		strings.EqualFold(p.Profile, "untrusted-agent") || strings.EqualFold(p.Profile, "untrusted_agent") ||
+		config.IsUntrustedOrSkillInstallProfile(p.Profile) ||
 		strings.EqualFold(p.Profile, "mcp-gateway") || strings.EqualFold(p.Profile, "mcp_gateway") {
 		selectedTemplate = devAgentProfileTemplate
 	} else if strings.EqualFold(p.Profile, "mcp") || strings.EqualFold(p.Profile, "mcp-wrap") || strings.EqualFold(p.Profile, "mcp_wrap") {

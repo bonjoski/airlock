@@ -31,6 +31,7 @@
 - `agent`: Autonomous coding assistants with AI model APIs, anti-loopback, and auto-leased Locksmith keys.
 - `dev-agent`: Developer coding agents with expanded credential masking (`~/.config/gh`, `~/.gnupg`) and anti-loopback.
 - `untrusted-agent`: Hardest third-party agent jail — immutable `PATH`, `--strict-home`, `--vet-strict`, SSH/shell-rc/cron lock, and `WAN=DENY` until `--allow-egress` or `--keyless-proxy`.
+- `skill-install`: Strictly egress-blocked skill installer sandbox (`WAN=DENY`; `--net`, `--egress-preset`, `--allow-egress`, `--allow-domain`, and `--keyless-proxy` refused fail-closed; `--strict-home`, immutable `PATH`, `--vet-strict`, no `~/.ssh`/`~/.locksmith`/keychain/hardlink access).
 - `strict`: Default-deny `$HOME` (`--strict-home`) + strict Argus/Siren pre-execution vetting (`--vet-strict`).
 - `airgap`: Total offline kernel isolation (denies all outbound network traffic).
 - `anti-loopback`: Hardened anti-loopback confinement blocking host localhost control-plane probing (CVE-2026-25253).

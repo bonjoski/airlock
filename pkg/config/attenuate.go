@@ -248,36 +248,44 @@ func AttenuateWorkspaceConfig(base *Config, untrusted *Config, workspaceRoot str
 
 	// 3. Domain allowlist: only narrow (intersect) against ceiling; never expand
 	if len(untrusted.Network.AllowDomains) > 0 {
-		ceiling := out.Network.AllowDomains
-		hasExplicitCeiling := len(ceiling) > 0
-		if !hasExplicitCeiling {
-			ceiling = StandardDefaultAllowDomains
-		}
+		if out.Network.Airgap {
+			issues = append(issues, ValidationIssue{
+				Field:    "network.allow_domains",
+				Severity: "WARNING",
+				Message:  "Workspace config cannot enable allow_domains when base profile enforces Airgap (WAN=DENY) (AIR-02).",
+			})
+		} else {
+			ceiling := out.Network.AllowDomains
+			hasExplicitCeiling := len(ceiling) > 0
+			if !hasExplicitCeiling {
+				ceiling = StandardDefaultAllowDomains
+			}
 
-		var narrowed []string
-		for _, d := range untrusted.Network.AllowDomains {
-			trimmed := strings.ToLower(strings.TrimSpace(d))
-			if !IsValidDomainRule(trimmed) {
-				issues = append(issues, ValidationIssue{
-					Field:    "network.allow_domains",
-					Severity: "WARNING",
-					Message:  fmt.Sprintf("Invalid or bare-TLD domain pattern %q stripped from workspace config (AIR-02).", d),
-				})
-				continue
+			var narrowed []string
+			for _, d := range untrusted.Network.AllowDomains {
+				trimmed := strings.ToLower(strings.TrimSpace(d))
+				if !IsValidDomainRule(trimmed) {
+					issues = append(issues, ValidationIssue{
+						Field:    "network.allow_domains",
+						Severity: "WARNING",
+						Message:  fmt.Sprintf("Invalid or bare-TLD domain pattern %q stripped from workspace config (AIR-02).", d),
+					})
+					continue
+				}
+				probeHost := strings.TrimPrefix(trimmed, "*.")
+				if MatchAnyDomain(ceiling, probeHost) {
+					narrowed = append(narrowed, trimmed)
+				} else {
+					issues = append(issues, ValidationIssue{
+						Field:    "network.allow_domains",
+						Severity: "WARNING",
+						Message:  fmt.Sprintf("Workspace config cannot expand allow_domains with %q outside base profile ceiling (AIR-02).", d),
+					})
+				}
 			}
-			probeHost := strings.TrimPrefix(trimmed, "*.")
-			if MatchAnyDomain(ceiling, probeHost) {
-				narrowed = append(narrowed, trimmed)
-			} else {
-				issues = append(issues, ValidationIssue{
-					Field:    "network.allow_domains",
-					Severity: "WARNING",
-					Message:  fmt.Sprintf("Workspace config cannot expand allow_domains with %q outside base profile ceiling (AIR-02).", d),
-				})
+			if hasExplicitCeiling || len(narrowed) > 0 {
+				out.Network.AllowDomains = narrowed
 			}
-		}
-		if hasExplicitCeiling || len(narrowed) > 0 {
-			out.Network.AllowDomains = narrowed
 		}
 	}
 

@@ -11,6 +11,7 @@ const (
 	ProfileAgent          = "agent"
 	ProfileDevAgent       = "dev-agent"
 	ProfileUntrustedAgent = "untrusted-agent"
+	ProfileSkillInstall   = "skill-install"
 	ProfileMCPGateway     = "mcp-gateway"
 	ProfileMCP            = "mcp"
 	ProfileWebWorker      = "web-worker"
@@ -180,6 +181,8 @@ var UntrustedAgentDefaultDenyPaths = appendUniquePaths([]string{
 	"~/.aws",
 	"~/.gnupg",
 	"~/.kube",
+	"~/.locksmith",
+	"~/Library/Keychains",
 	"~/.config/gh",
 	"~/.config/gcloud",
 	"~/.azure",
@@ -222,6 +225,23 @@ var WebWorkerDefaultShellDenials = []string{
 	"/bin/ksh",
 	"/usr/bin/python3",
 	"/usr/bin/perl",
+}
+
+// IsUntrustedAgentProfile reports whether name resolves to the untrusted-agent profile.
+func IsUntrustedAgentProfile(name string) bool {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	return norm == ProfileUntrustedAgent || norm == "untrusted_agent"
+}
+
+// IsSkillInstallProfile reports whether name resolves to the egress-blocked skill-install profile.
+func IsSkillInstallProfile(name string) bool {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	return norm == ProfileSkillInstall || norm == "skill_install"
+}
+
+// IsUntrustedOrSkillInstallProfile reports whether name resolves to either untrusted-agent or skill-install.
+func IsUntrustedOrSkillInstallProfile(name string) bool {
+	return IsUntrustedAgentProfile(name) || IsSkillInstallProfile(name)
 }
 
 // GetBuiltinProfile constructs a pre-configured, hardened policy for known execution profiles.
@@ -442,7 +462,7 @@ func GetBuiltinProfile(name string) (*Config, error) {
 
 		return cfg, nil
 
-	case ProfileUntrustedAgent, "untrusted_agent":
+	case ProfileUntrustedAgent, "untrusted_agent", ProfileSkillInstall, "skill_install":
 		cfg := DefaultConfig()
 		cfg.Version = "1"
 		cfg.Mode = ModeStrict
@@ -470,7 +490,7 @@ func GetBuiltinProfile(name string) (*Config, error) {
 		return cfg, nil
 
 	default:
-		return nil, fmt.Errorf("unknown execution profile %q (available: standard, agent, dev-agent, untrusted-agent, mcp-gateway, mcp, web-worker, strict, airgap, anti-loopback, default)", name)
+		return nil, fmt.Errorf("unknown execution profile %q (available: standard, agent, dev-agent, untrusted-agent, skill-install, mcp-gateway, mcp, web-worker, strict, airgap, anti-loopback, default)", name)
 	}
 }
 

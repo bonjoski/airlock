@@ -48,6 +48,7 @@ airlock explain --last --why
 | [09. Default-Deny `$HOME`](docs/use-cases/09-default-deny-home-and-workstation-secrets.md) | Flip `$HOME` to allowlist mode (`--strict-home`) | `airlock run --profile dev-agent --strict-home -- <cmd>` |
 | [10. Debugging `--strict-home` & Polyglot Builds](docs/use-cases/10-debugging-strict-home-and-polyglot-builds.md) | Preview rules via `--dry-run`, polyglot cache diagnostics & `gc` | `airlock run --profile strict --dry-run -- swift build` |
 | [Untrusted Agent Frameworks](docs/use-cases/confinement-for-untrusted-agent-frameworks.md) | Immutable `PATH`, SSH/rc lock & declared-API-only egress | `airlock run --profile untrusted-agent --allow-egress api.anthropic.com -- <cmd>` |
+| [Forensic Skill Installation](docs/use-cases/forensic-skill-install.md) | Egress-blocked `skill-install` jail + `oathgate` CoW diff + `soulcaster` provenance | `airlock run --profile skill-install -- <cmd>` |
 
 ---
 
@@ -478,6 +479,7 @@ Supported profiles:
 - `agent`: Autonomous coding assistants with anti-loopback and LLM API egress.
 - `dev-agent`: Autonomous coding agents with strict credential isolation (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config/gh`).
 - `untrusted-agent`: Strict confinement for third-party agent frameworks (immutable `PATH`, ambient secret & linker scrubbing, `~/.ssh/authorized_keys` / shell rc / LaunchAgents / `/etc/cron*` lockdown, default `WAN=DENY`, `--allow-egress` / loopback `--keyless-proxy`).
+- `skill-install`: Strictly egress-blocked sandbox for skill installers and helper scripts (`WAN=DENY`; `--net`, `--egress-preset`, `--allow-egress`, `--allow-domain`, and `--keyless-proxy` refused fail-closed; `--strict-home`, immutable `PATH`, `--vet-strict`, no `~/.ssh`/`~/.locksmith`/keychain/hardlink access).
 - `mcp-gateway`: Model Context Protocol servers/registries with anti-loopback and credential isolation (CVE-2026-125926).
 - `web-worker`: Web application runtimes defended against child webshell execution (AntiFox defense).
 - `strict`: Strict pre-execution AST vetting and minimal filesystem mutations.

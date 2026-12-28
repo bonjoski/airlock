@@ -138,16 +138,26 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		canaryMatcher = proxy.NewSessionCanaryMatcher(sc.Canaries())
 	}
 
-	// 4. Start Egress Proxy (unless in airgap mode, direct network mode, mcp wrapper, or untrusted-agent keyless/airgap mode)
+	// 4. Start Egress Proxy (unless in airgap mode, direct network mode, mcp wrapper, skill-install, or untrusted-agent keyless/airgap mode)
 	var prx proxy.Proxy
 	isMCP := strings.EqualFold(m.opts.Profile, "mcp") || strings.EqualFold(m.opts.Profile, "mcp-wrap") || strings.EqualFold(m.opts.Profile, "mcp_wrap")
-	isUntrustedAgent := strings.EqualFold(m.opts.Profile, "untrusted-agent") || strings.EqualFold(m.opts.Profile, "untrusted_agent")
+	isUntrustedAgent := config.IsUntrustedAgentProfile(m.opts.Profile)
+	isSkillInstall := config.IsSkillInstallProfile(m.opts.Profile)
+	isUntrustedOrSkill := isUntrustedAgent || isSkillInstall
 
 	var uaCfg profile.UntrustedAgentConfig
 	effectiveAirgap := m.opts.Airgap
 	effectiveAllowDirectNet := m.opts.AllowDirectNet
 	effectiveAllowedDomains := m.opts.AllowedDomains
-	if isUntrustedAgent {
+	if isSkillInstall {
+		if len(m.opts.AllowEgressHosts) > 0 || strings.TrimSpace(m.opts.KeylessProxyAddr) != "" || len(m.opts.AllowedDomains) > 0 || m.opts.AllowDirectNet {
+			return 1, errors.New("skill-install: network egress, proxies, and allowed domains are forbidden (egress-blocked profile)")
+		}
+		uaCfg = profile.UntrustedAgentConfig{WorkDir: m.opts.WorkspaceRoot}
+		effectiveAirgap = true
+		effectiveAllowDirectNet = false
+		effectiveAllowedDomains = nil
+	} else if isUntrustedAgent {
 		uaCfg = profile.UntrustedAgentConfig{
 			WorkDir:          m.opts.WorkspaceRoot,
 			AllowEgressHosts: m.opts.AllowEgressHosts,
@@ -172,7 +182,7 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		}
 	}
 
-	needBuiltInProxy := !effectiveAirgap && !effectiveAllowDirectNet && !isMCP
+	needBuiltInProxy := !effectiveAirgap && !effectiveAllowDirectNet && !isMCP && !isSkillInstall
 	if isUntrustedAgent && uaCfg.KeylessProxyAddr != "" && len(uaCfg.AllowEgressHosts) == 0 {
 		needBuiltInProxy = false
 	}
@@ -214,7 +224,7 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	antiLoopback := m.opts.AntiLoopback
 	if m.opts.Profile == "anti-loopback" || m.opts.Profile == "anti_loopback" ||
 		m.opts.Profile == "dev-agent" || m.opts.Profile == "dev_agent" ||
-		isUntrustedAgent ||
+		isUntrustedOrSkill ||
 		m.opts.Profile == "mcp-gateway" || m.opts.Profile == "mcp_gateway" ||
 		m.opts.Profile == "agent" || m.opts.Profile == "strict-agent" {
 		antiLoopback = true
@@ -263,6 +273,8 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		profileStr, err = profile.GenerateDevAgentSeatbelt(seatbeltParams)
 	case "untrusted-agent", "untrusted_agent":
 		profileStr, err = profile.GenerateUntrustedAgentSeatbelt(seatbeltParams, uaCfg)
+	case "skill-install", "skill_install":
+		profileStr, err = profile.GenerateSkillInstallSeatbelt(seatbeltParams, uaCfg)
 	default:
 		profileStr, err = m.generator.Generate(seatbeltParams)
 	}
@@ -283,10 +295,10 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 
 	sanitizer := env.NewSanitizer(envConfig)
 	sanitizedEnv := sanitizer.Sanitize(os.Environ())
-	if isUntrustedAgent {
+	if isUntrustedOrSkill {
 		sanitizedEnv, err = profile.BuildUntrustedAgentEnv(sanitizedEnv, uaCfg)
 		if err != nil {
-			return 1, fmt.Errorf("sandbox: failed to build untrusted-agent environment: %w", err)
+			return 1, fmt.Errorf("sandbox: failed to build %s environment: %w", m.opts.Profile, err)
 		}
 	}
 

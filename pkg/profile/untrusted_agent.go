@@ -434,11 +434,35 @@ func generatePlaceholderToken() (string, error) {
 }
 
 // GenerateUntrustedAgentSeatbelt synthesizes a hardened macOS Seatbelt SBPL policy for
-// third-party untrusted agent frameworks. It enforces WAN=DENY by default when no egress
+// third-party untrusted agent frameworks and skill-install sandboxes. It enforces WAN=DENY by default when no egress
 // hosts or keyless proxy are configured, blocks loopback probing except the declared proxy
 // port, and explicitly denies read/write/link access to ~/.ssh, ~/.ssh/authorized_keys,
 // ~/.bashrc, ~/.zshrc, ~/.profile, ~/Library/LaunchAgents, and /etc/cron*.
 func GenerateUntrustedAgentSeatbelt(p seatbelt.Params, cfg UntrustedAgentConfig) (string, error) {
+	if config.IsSkillInstallProfile(p.Profile) {
+		p.Profile = config.ProfileSkillInstall
+	} else {
+		p.Profile = UntrustedAgentProfileName
+	}
+	return generateHardenedUntrustedSeatbelt(p, cfg)
+}
+
+// GenerateSkillInstallSeatbelt synthesizes a hardened, strictly egress-blocked macOS Seatbelt
+// SBPL policy for executing untrusted skill installers and helper scripts (RFC-2026-12-23-104).
+// Any non-empty AllowEgressHosts, KeylessProxyAddr, ProxyPort, or AllowDirectNet is rejected fail-closed.
+func GenerateSkillInstallSeatbelt(p seatbelt.Params, cfg UntrustedAgentConfig) (string, error) {
+	if len(cfg.AllowEgressHosts) > 0 || strings.TrimSpace(cfg.KeylessProxyAddr) != "" || p.ProxyPort > 0 || p.AllowDirectNet {
+		return "", fmt.Errorf("skill-install: egress hosts, keyless proxies, and direct networking are forbidden (egress-blocked profile)")
+	}
+	p.Profile = config.ProfileSkillInstall
+	p.Airgap = true
+	p.ProxyPort = 0
+	p.AllowedLoopbackPorts = nil
+	p.AllowDirectNet = false
+	return generateHardenedUntrustedSeatbelt(p, UntrustedAgentConfig{WorkDir: cfg.WorkDir})
+}
+
+func generateHardenedUntrustedSeatbelt(p seatbelt.Params, cfg UntrustedAgentConfig) (string, error) {
 	if len(cfg.AllowEgressHosts) > 0 {
 		if err := ValidateEgressAllowlist(cfg.AllowEgressHosts); err != nil {
 			return "", err
@@ -465,7 +489,9 @@ func GenerateUntrustedAgentSeatbelt(p seatbelt.Params, cfg UntrustedAgentConfig)
 		p.UserHome = home
 	}
 
-	p.Profile = UntrustedAgentProfileName
+	if !config.IsUntrustedOrSkillInstallProfile(p.Profile) {
+		p.Profile = UntrustedAgentProfileName
+	}
 	p.AntiLoopback = true
 	p.StrictHome = true
 	p.AllowDirectNet = false // Untrusted agents NEVER receive direct WAN socket access

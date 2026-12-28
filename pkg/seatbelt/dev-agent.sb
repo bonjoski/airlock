@@ -61,6 +61,9 @@
 (deny file-read*
   (subpath "{{.UserHome}}"){{if .UserHomeData}}
   (subpath "{{.UserHomeData}}"){{end}})
+(deny file-link
+  (subpath "{{.UserHome}}"){{if .UserHomeData}}
+  (subpath "{{.UserHomeData}}"){{end}})
 (allow file-read-metadata
   (literal "{{.UserHome}}"){{if .UserHomeData}}
   (literal "{{.UserHomeData}}"){{end}}{{range .StrictHomeMetadataAncestors}}

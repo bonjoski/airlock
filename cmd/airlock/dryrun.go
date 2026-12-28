@@ -91,7 +91,17 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 		profName = config.ProfileStandard
 	}
 	normProf := strings.ToLower(strings.TrimSpace(profName))
-	isUntrusted := normProf == "untrusted-agent" || normProf == "untrusted_agent"
+	isUntrusted := config.IsUntrustedOrSkillInstallProfile(normProf)
+	isSkillInstall := config.IsSkillInstallProfile(normProf)
+
+	if isSkillInstall {
+		if len(opts.AllowEgressHosts) > 0 || strings.TrimSpace(opts.KeylessProxyAddr) != "" || len(opts.AllowedDomains) > 0 || opts.AllowDirectNet {
+			return nil, fmt.Errorf("skill-install: network egress, proxies, and allowed domains are forbidden (egress-blocked profile)")
+		}
+		opts.Airgap = true
+		opts.AllowDirectNet = false
+		opts.AllowedDomains = nil
+	}
 
 	strictHome := opts.StrictHome
 	if isUntrusted || normProf == "strict" {
@@ -100,13 +110,13 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 
 	antiLoopback := opts.AntiLoopback
 	switch normProf {
-	case "anti-loopback", "anti_loopback", "dev-agent", "dev_agent", "untrusted-agent", "untrusted_agent", "mcp-gateway", "mcp_gateway", "agent", "strict-agent":
+	case "anti-loopback", "anti_loopback", "dev-agent", "dev_agent", "untrusted-agent", "untrusted_agent", "skill-install", "skill_install", "mcp-gateway", "mcp_gateway", "agent", "strict-agent":
 		antiLoopback = true
 	}
 
 	proxyPort := 0
 	proxyURL := ""
-	if !opts.Airgap && !opts.AllowDirectNet && normProf != "mcp" && normProf != "mcp-wrap" && normProf != "mcp_wrap" {
+	if !opts.Airgap && !opts.AllowDirectNet && !isSkillInstall && normProf != "mcp" && normProf != "mcp-wrap" && normProf != "mcp_wrap" {
 		if !(isUntrusted && opts.KeylessProxyAddr != "" && len(opts.AllowEgressHosts) == 0) {
 			proxyPort = 18443 // Synthetic placeholder port for dry-run policy preview
 			proxyURL = "http://127.0.0.1:18443"
@@ -170,6 +180,8 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 			compiledPolicy, genErr = profile.GenerateDevAgentSeatbelt(sbParams)
 		case "untrusted-agent", "untrusted_agent":
 			compiledPolicy, genErr = profile.GenerateUntrustedAgentSeatbelt(sbParams, uaCfg)
+		case "skill-install", "skill_install":
+			compiledPolicy, genErr = profile.GenerateSkillInstallSeatbelt(sbParams, uaCfg)
 		default:
 			compiledPolicy, genErr = seatbelt.NewGenerator().Generate(sbParams)
 		}

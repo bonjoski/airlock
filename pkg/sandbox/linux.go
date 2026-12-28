@@ -175,9 +175,14 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		"--unshare-uts",
 	}
 
+	isSkillInstall := config.IsSkillInstallProfile(l.opts.Profile)
+	if isSkillInstall && (len(l.opts.AllowEgressHosts) > 0 || strings.TrimSpace(l.opts.KeylessProxyAddr) != "" || len(l.opts.AllowedDomains) > 0 || l.opts.AllowDirectNet) {
+		return nil, errors.New("skill-install: network egress, proxies, and allowed domains are forbidden (egress-blocked profile)")
+	}
+
 	// Network Namespace Detachment (V-09 / AIR-06: Isolates network when airgapped or when direct network is disabled)
 	isPermissive := strings.EqualFold(l.opts.Profile, "permissive")
-	if l.opts.Airgap || strings.EqualFold(l.opts.Profile, "airgap") ||
+	if isSkillInstall || l.opts.Airgap || strings.EqualFold(l.opts.Profile, "airgap") ||
 		(!l.opts.AllowDirectNet && (l.opts.AntiLoopback || !isPermissive ||
 			strings.EqualFold(l.opts.Profile, "anti-loopback") ||
 			strings.EqualFold(l.opts.Profile, "anti_loopback") ||
@@ -186,6 +191,8 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 			strings.EqualFold(l.opts.Profile, "dev_agent") ||
 			strings.EqualFold(l.opts.Profile, "untrusted-agent") ||
 			strings.EqualFold(l.opts.Profile, "untrusted_agent") ||
+			strings.EqualFold(l.opts.Profile, "skill-install") ||
+			strings.EqualFold(l.opts.Profile, "skill_install") ||
 			strings.EqualFold(l.opts.Profile, "mcp") ||
 			strings.EqualFold(l.opts.Profile, "mcp-wrap") ||
 			strings.EqualFold(l.opts.Profile, "mcp_wrap") ||
@@ -199,7 +206,7 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 	effectiveDenies := append([]string(nil), landlock.DevAgentDefaultDenyPaths...)
 	effectiveDenies = append(effectiveDenies, l.opts.ExtraDenyRead...)
 	effectiveDenies = append(effectiveDenies, l.opts.ExtraDenyWrite...)
-	isUntrustedProfile := strings.EqualFold(l.opts.Profile, "untrusted-agent") || strings.EqualFold(l.opts.Profile, "untrusted_agent")
+	isUntrustedProfile := config.IsUntrustedOrSkillInstallProfile(l.opts.Profile)
 	if isUntrustedProfile {
 		effectiveDenies = append(effectiveDenies, profile.UntrustedAgentDefaultDenyPaths...)
 	}
@@ -373,8 +380,8 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		args = append(args, "--bind-try", cleanedSock, cleanedSock)
 	}
 
-	// Read-Only Host Package Caches (V-12: Prevents Cold Cache Penalty)
-	if l.cacheMgr != nil && userHome != "" {
+	// Read-Only Host Package Caches (V-12: Prevents Cold Cache Penalty; omitted for untrusted-agent & skill-install)
+	if !isUntrustedProfile && l.cacheMgr != nil && userHome != "" {
 		cacheMounts := l.cacheMgr.GetHostCacheMounts(userHome)
 		for _, m := range cacheMounts {
 			args = append(args, "--dir", m.HostPath, "--ro-bind-try", m.HostPath, m.HostPath)
@@ -382,6 +389,7 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 	}
 
 	// Host user runtime toolchains for Go, Rust, Node, Python (Read-Only)
+	// Strictly omit ~/.local/bin (and host user caches above) under untrusted-agent / skill-install.
 	if userHome != "" {
 		userToolchains := []string{
 			filepath.Join(userHome, ".cargo", "bin"),
@@ -390,7 +398,9 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 			filepath.Join(userHome, ".nvm"),
 			filepath.Join(userHome, ".fnm"),
 			filepath.Join(userHome, ".pyenv"),
-			filepath.Join(userHome, ".local", "bin"),
+		}
+		if !isUntrustedProfile {
+			userToolchains = append(userToolchains, filepath.Join(userHome, ".local", "bin"))
 		}
 		for _, tc := range userToolchains {
 			args = append(args, "--dir", tc, "--ro-bind-try", tc, tc)
@@ -589,12 +599,16 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 			"--tmpfs", "/proc/sys",
 			"--ro-bind-try", unreadableMask, "/proc/kcore",
 		)
-	case strings.EqualFold(l.opts.Profile, "untrusted-agent") || strings.EqualFold(l.opts.Profile, "untrusted_agent"):
-		args = profile.AugmentBwrapRuntimeFlagsForUntrustedAgent(args, unreadableMask, profile.UntrustedAgentConfig{
+	case config.IsUntrustedOrSkillInstallProfile(l.opts.Profile):
+		uaCfg := profile.UntrustedAgentConfig{
 			WorkDir:          l.opts.WorkspaceRoot,
 			AllowEgressHosts: l.opts.AllowEgressHosts,
 			KeylessProxyAddr: l.opts.KeylessProxyAddr,
-		})
+		}
+		if isSkillInstall {
+			uaCfg = profile.UntrustedAgentConfig{WorkDir: l.opts.WorkspaceRoot}
+		}
+		args = profile.AugmentBwrapRuntimeFlagsForUntrustedAgent(args, unreadableMask, uaCfg)
 		maskTargets = append(maskTargets, profile.UntrustedAgentSystemDenyTargets()...)
 		maskTargets = append(maskTargets, profile.ExpandHomeDenyTargets(userHome, profile.UntrustedAgentDefaultDenyPaths)...)
 	}
@@ -715,9 +729,13 @@ func (l *LinuxEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		canaryMatcher = proxy.NewSessionCanaryMatcher(sc.Canaries())
 	}
 
-	// 4. Start Egress Proxy (unless in airgap mode or direct network mode)
+	// 4. Start Egress Proxy (unless in airgap/skill-install mode or direct network mode)
+	isSkillInstall := config.IsSkillInstallProfile(l.opts.Profile)
+	if isSkillInstall && (len(l.opts.AllowEgressHosts) > 0 || strings.TrimSpace(l.opts.KeylessProxyAddr) != "" || len(l.opts.AllowedDomains) > 0 || l.opts.AllowDirectNet) {
+		return 1, errors.New("skill-install: network egress, proxies, and allowed domains are forbidden (egress-blocked profile)")
+	}
 	var prx proxy.Proxy
-	if !l.opts.Airgap && !l.opts.AllowDirectNet {
+	if !isSkillInstall && !l.opts.Airgap && !l.opts.AllowDirectNet {
 		p, err := proxy.NewWithOptions(proxy.Options{
 			AllowedDomains: l.opts.AllowedDomains,
 			Logger:         l.opts.AuditLogger,
@@ -791,15 +809,18 @@ func (l *LinuxEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	}
 	sanitizer := env.NewSanitizer(envConfig)
 	sanitizedEnv := sanitizer.Sanitize(os.Environ())
-	if strings.EqualFold(l.opts.Profile, "untrusted-agent") || strings.EqualFold(l.opts.Profile, "untrusted_agent") {
+	if config.IsUntrustedOrSkillInstallProfile(l.opts.Profile) {
 		uaCfg := profile.UntrustedAgentConfig{
 			WorkDir:          l.opts.WorkspaceRoot,
 			AllowEgressHosts: l.opts.AllowEgressHosts,
 			KeylessProxyAddr: l.opts.KeylessProxyAddr,
 		}
+		if isSkillInstall {
+			uaCfg = profile.UntrustedAgentConfig{WorkDir: l.opts.WorkspaceRoot}
+		}
 		sanitizedEnv, err = profile.BuildUntrustedAgentEnv(sanitizedEnv, uaCfg)
 		if err != nil {
-			return 1, fmt.Errorf("sandbox: failed to build untrusted-agent environment: %w", err)
+			return 1, fmt.Errorf("sandbox: failed to build %s environment: %w", l.opts.Profile, err)
 		}
 	}
 

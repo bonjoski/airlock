@@ -428,7 +428,7 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 	_ = os.MkdirAll(filepath.Join(mockHome, ".ssh"), 0700)
 	_ = os.MkdirAll(filepath.Join(mockHome, ".cursor"), 0700)
 
-	for _, prof := range []string{"mcp", "mcp-gateway", "untrusted-agent", "dev-agent"} {
+	for _, prof := range []string{"mcp", "mcp-gateway", "untrusted-agent", "skill-install", "dev-agent"} {
 		eng := &LinuxEngine{
 			opts: Options{
 				WorkspaceRoot: filepath.Join(tempDir, "workspace"),
@@ -475,6 +475,29 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 			if authKeysIdx == -1 || sshDirIdx == -1 || authKeysIdx > sshDirIdx {
 				t.Errorf("untrusted-agent must mount ~/.ssh/authorized_keys BEFORE ~/.ssh (got authKeysIdx=%d sshDirIdx=%d)", authKeysIdx, sshDirIdx)
 			}
+		}
+		if prof == "untrusted-agent" || prof == "skill-install" {
+			localBin := filepath.ToSlash(filepath.Join(mockHome, ".local", "bin"))
+			npmCache := filepath.ToSlash(filepath.Join(mockHome, ".npm"))
+			for _, a := range args {
+				slash := filepath.ToSlash(a)
+				if slash == localBin || slash == npmCache {
+					t.Errorf("%s Linux bwrap args must omit %q", prof, a)
+				}
+			}
+		}
+	}
+
+	// skill-install must fail closed in BuildBwrapArgs if egress/proxy/domains are set
+	for _, bad := range []Options{
+		{WorkspaceRoot: filepath.Join(tempDir, "workspace"), Profile: "skill-install", AllowEgressHosts: []string{"example.com"}},
+		{WorkspaceRoot: filepath.Join(tempDir, "workspace"), Profile: "skill-install", KeylessProxyAddr: "127.0.0.1:8443"},
+		{WorkspaceRoot: filepath.Join(tempDir, "workspace"), Profile: "skill-install", AllowedDomains: []string{"example.com"}},
+		{WorkspaceRoot: filepath.Join(tempDir, "workspace"), Profile: "skill-install", AllowDirectNet: true},
+	} {
+		engBad := &LinuxEngine{opts: bad, bwrapPath: "/usr/bin/bwrap", seccomp: filter, cacheMgr: cache.NewManager()}
+		if _, err := engBad.BuildBwrapArgs(sc, seccompFile, mockHome); err == nil {
+			t.Errorf("skill-install BuildBwrapArgs accepted forbidden network opts %+v", bad)
 		}
 	}
 
