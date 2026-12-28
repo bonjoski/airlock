@@ -4,3 +4,4 @@ paths:
   pkg/landlock: bonjoski/airlock/landlock
   pkg/seccomp: bonjoski/airlock/seccomp
   pkg/mcp: bonjoski/airlock/mcp
+require_test_proof: true
