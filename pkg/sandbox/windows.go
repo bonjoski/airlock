@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
 	"strings"
 	"syscall"
 	"time"
@@ -291,21 +290,14 @@ func (w *WindowsEngine) Execute(ctx context.Context, cmdArgs []string) (int, err
 		procCloseHandle.Call(hProc)
 	}
 
-	// 12. Signal Handling (Graceful termination forward)
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt)
-	defer signal.Stop(sigChan)
-
-	go func() {
-		for sig := range sigChan {
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(sig)
-			}
-		}
-	}()
+	// 12. Signal Handling (register before Wait and stop immediately after Wait)
+	attachSignals, stopSignals := prepareProcessSignalForwarder(os.Interrupt)
+	defer stopSignals()
+	attachSignals(cmd.Process)
 
 	// 13. Wait for Process Termination
 	err = cmd.Wait()
+	stopSignals()
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError

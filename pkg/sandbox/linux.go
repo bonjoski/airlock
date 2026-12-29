@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -925,25 +924,18 @@ func (l *LinuxEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		cmd.Stdin = nil
 	}
 
-	// 10. Signal Forwarding
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sigChan)
+	// 10. Signal Forwarding (register before cmd.Start to buffer startup signals)
+	attachSignals, stopSignals := prepareProcessSignalForwarder(os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stopSignals()
 
 	if err := cmd.Start(); err != nil {
 		return 1, fmt.Errorf("sandbox: failed to start sandboxed process: %w", err)
 	}
-
-	go func() {
-		for sig := range sigChan {
-			if cmd.Process != nil {
-				_ = cmd.Process.Signal(sig)
-			}
-		}
-	}()
+	attachSignals(cmd.Process)
 
 	// 11. Wait for Termination and Forward Exit Code
 	err = cmd.Wait()
+	stopSignals()
 	exitCode := 0
 	if err != nil {
 		var exitErr *exec.ExitError
