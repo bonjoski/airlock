@@ -333,6 +333,7 @@
 ;; 6. Network Isolation Policy: Local Stdio, UDS, and Loopback Only (Zero WAN Egress by default)
 (deny network*)
 
+{{if and (not .Airgap) (not .AntiLoopback)}}
 ;; Local loopback (localhost / 127.0.0.1 / ::1)
 (allow network-inbound (local ip "localhost:*"))
 (allow network-outbound (to ip "localhost:*"))
@@ -346,11 +347,17 @@
 (allow network-outbound (literal "{{.}}") (subpath "{{.}}"))
 {{end}}
 {{end}}
+{{end}}
 
-{{if gt .AllowNetworkPort 0}}
+{{if and (not .Airgap) (gt .AllowNetworkPort 0)}}
 ;; Allowlisted External Network Endpoint
 (allow network-outbound (to tcp "*:{{.AllowNetworkPort}}"))
 (allow network-outbound (to udp "*:53"))
 (allow network-outbound (to tcp "*:53"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder") (literal "/var/run/mDNSResponder"))
+{{end}}
+{{if .AntiLoopback}}
+;; Trailing loopback defense-in-depth when AntiLoopback is active (CVE-2026-25253 / block_loopback_net)
+(deny network-outbound (to ip "localhost:*"))
+(deny network-inbound (local ip "localhost:*"))
 {{end}}

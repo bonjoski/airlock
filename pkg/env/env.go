@@ -110,24 +110,36 @@ func BuildCleanEnvironment(cfg Config, hostEnv []string) []string {
 	return NewSanitizer(cfg).Sanitize(hostEnv)
 }
 
+// IsDenied reports whether key matches any entry in denyList case-insensitively.
+func IsDenied(key string, denyList []string) bool {
+	trimmedKey := strings.TrimSpace(key)
+	if trimmedKey == "" {
+		return false
+	}
+	for _, d := range denyList {
+		if td := strings.TrimSpace(d); td != "" && strings.EqualFold(td, trimmedKey) {
+			return true
+		}
+	}
+	return false
+}
+
 // Sanitize filters host environment variables, purges unsafe relative entries from PATH,
 // injects virtual paths, deduplicates keys, and exports the nesting sentinel __AIRLOCK_ACTIVE=1.
 func (s *DefaultSanitizer) Sanitize(hostEnv []string) []string {
-	denySet := make(map[string]bool, len(s.config.DenyEnv))
+	denySet := make(map[string]bool, len(s.config.DenyEnv)*2)
 	for _, d := range s.config.DenyEnv {
 		trimmed := strings.TrimSpace(d)
 		if trimmed != "" {
 			denySet[trimmed] = true
-			if runtime.GOOS == "windows" {
-				denySet[strings.ToUpper(trimmed)] = true
-			}
+			denySet[strings.ToUpper(trimmed)] = true
 		}
 	}
 
 	keepSet := make(map[string]bool, len(s.config.KeepEnv))
 	for _, k := range s.config.KeepEnv {
 		trimmed := strings.TrimSpace(k)
-		if trimmed != "" && !denySet[trimmed] && !(runtime.GOOS == "windows" && denySet[strings.ToUpper(trimmed)]) {
+		if trimmed != "" && !denySet[trimmed] && !denySet[strings.ToUpper(trimmed)] {
 			keepSet[trimmed] = true
 		}
 	}
@@ -169,7 +181,7 @@ func (s *DefaultSanitizer) Sanitize(hostEnv []string) []string {
 		}
 
 		// Explicit deny list takes absolute priority
-		if denySet[key] || (runtime.GOOS == "windows" && denySet[keyUpper]) {
+		if denySet[key] || denySet[keyUpper] {
 			continue
 		}
 

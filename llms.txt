@@ -18,6 +18,7 @@
 - `airlock profile [list|show <name>|diff <a> <b>] [--json] [--quiet]` (alias: `profiles`): List grouped execution profiles, inspect rules, or diff two profiles.
 - `airlock vet [--strict] [--dir <path>] [--profile <name>] [--config <path>] [--sbpl <path>] [--json] [--why] [-- <command>]`: Run Argus supply-chain inspection and Siren hard-boundary profile linting (exits `30` on findings).
 - `airlock policy <manifest|validate> [--json|--stdin]`: Emit Airlock's canonical PPMS v1 policy manifest JSON or validate EPVP v1 policy blocks fail-closed via stdin.
+- Startup EPVP enforcement: `BONJOSKI_POLICY_AIRLOCK` (`<=64 KiB` JSON) is validated fail-closed at startup (exit `30` redacted error; `--help`/`version`/`doctor`/`policy manifest`/`policy validate` exempt) and enforces `profile_mode`, `block_loopback_net`, `deny_network_egress`, `strict_home`, `restricted_paths`, `allowed_worktree_dirs`, and `strip_env_vars` on execution.
 - `airlock audit [list|tail|stats|export|prune] [flags]`: Query (`audit list --limit 20`), stream (`audit tail`), aggregate (`audit stats`), export (`audit export`), or prune (`audit prune --older-than 30d`) `~/.airlock/audit.log`.
 - `airlock config [validate|show] [--config <path>] [--json] [--quiet]`: Validate `airlock.yaml` guardrails or display effective configuration.
 - `airlock shim [install|uninstall|list|status] [--target <dir>] [--json] [--quiet]`: Manage transparent `$PATH` shims and inspect activation status.

@@ -612,3 +612,76 @@ func TestLinuxEngine_BuildBwrapArgs_DirectoryMaskNeverUsesRegularFile(t *testing
 		}
 	}
 }
+
+func TestLinuxEngine_BuildBwrapArgs_ExtraDenyReadSymlinkAndTilde(t *testing.T) {
+	tempDir := t.TempDir()
+	wsDir := filepath.Join(tempDir, "ws")
+	mockHome := filepath.Join(tempDir, "home")
+	realSecret := filepath.Join(tempDir, "real_secret")
+	symSecret := filepath.Join(tempDir, "sym_secret")
+	tildeSecret := filepath.Join(mockHome, "secret_dir")
+	for _, d := range []string{wsDir, realSecret, tildeSecret} {
+		if err := os.MkdirAll(d, 0755); err != nil {
+			t.Fatalf("MkdirAll %s failed: %v", d, err)
+		}
+	}
+	if err := os.Symlink(realSecret, symSecret); err != nil {
+		t.Fatalf("Symlink failed: %v", err)
+	}
+
+	sc, err := scratch.New(tempDir)
+	if err != nil {
+		t.Fatalf("scratch.New failed: %v", err)
+	}
+	defer func() { _ = sc.Cleanup() }()
+
+	filter := seccomp.NewFilter()
+	seccompFile, err := filter.CreateFilterFile("amd64")
+	if err != nil {
+		t.Fatalf("CreateFilterFile failed: %v", err)
+	}
+	defer func() {
+		_ = seccompFile.Close()
+		_ = os.Remove(seccompFile.Name())
+	}()
+
+	eng := &LinuxEngine{
+		opts: Options{
+			WorkspaceRoot: wsDir,
+			ExtraDenyRead: []string{symSecret, "~/secret_dir"},
+		},
+		bwrapPath: "/usr/bin/bwrap",
+		seccomp:   filter,
+		cacheMgr:  cache.NewManager(),
+	}
+	args, err := eng.BuildBwrapArgs(sc, seccompFile, mockHome)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs failed: %v", err)
+	}
+
+	resolvedRealSecret, err := filepath.EvalSymlinks(realSecret)
+	if err != nil {
+		t.Fatalf("EvalSymlinks failed: %v", err)
+	}
+	hasMask := func(target, maskSubstr string) bool {
+		for i := 0; i+2 < len(args); i++ {
+			if (args[i] == "--ro-bind-try" || args[i] == "--ro-bind") && strings.Contains(args[i+1], maskSubstr) && args[i+2] == target {
+				return true
+			}
+		}
+		return false
+	}
+	// symSecret is Lstat'd as a symlink (file mask), resolved real target & ~/secret_dir are directories (dir mask).
+	for _, tc := range []struct {
+		target string
+		mask   string
+	}{
+		{symSecret, ".airlock_secret_mask"},
+		{resolvedRealSecret, ".airlock_secret_dir_mask"},
+		{tildeSecret, ".airlock_secret_dir_mask"},
+	} {
+		if !hasMask(tc.target, tc.mask) {
+			t.Errorf("FAIL-OPEN: expected bwrap deny-read %s mount for %q, args=%v", tc.mask, tc.target, args)
+		}
+	}
+}

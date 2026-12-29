@@ -306,6 +306,9 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	if len(m.opts.LeasedSecrets) > 0 {
 		lsClient := secrets.NewLocksmithClient(m.opts.LocksmithSocket)
 		for _, secretName := range m.opts.LeasedSecrets {
+			if env.IsDenied(secretName, m.opts.DenyEnv) {
+				return 1, fmt.Errorf("sandbox: refusing to lease denied environment variable %q", secretName)
+			}
 			resp, cleanup, leaseErr := lsClient.RequestLease(ctx, secretName, 5*time.Minute, m.opts.SessionTicket)
 			if leaseErr != nil {
 				return 1, fmt.Errorf("sandbox: failed to lease secret %q from Locksmith: %w", secretName, leaseErr)
@@ -319,6 +322,9 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	for _, envVar := range m.opts.ExtraEnv {
 		if idx := strings.Index(envVar, "="); idx != -1 {
 			k := envVar[:idx]
+			if env.IsDenied(k, m.opts.DenyEnv) {
+				continue
+			}
 			prefix := k + "="
 			replaced := false
 			for i, existing := range sanitizedEnv {

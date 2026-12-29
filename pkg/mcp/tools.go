@@ -8,12 +8,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/bonjoski/airlock/pkg/audit"
 	"github.com/bonjoski/airlock/pkg/config"
+	"github.com/bonjoski/airlock/pkg/env"
+	"github.com/bonjoski/airlock/pkg/epvp"
 	"github.com/bonjoski/airlock/pkg/redact"
 	"github.com/bonjoski/airlock/pkg/sandbox"
 	"github.com/bonjoski/airlock/pkg/secrets"
@@ -412,6 +415,7 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 
 	airgap := args.Airgap
 	antiLoopback := true
+	strictHome := false
 	extraDomains := append([]string(nil), args.AllowDomains...)
 	keptEnvVars := append([]string(nil), args.KeepEnv...)
 	var deniedEnvVars []string
@@ -451,6 +455,85 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 		ignoredVetRules = append(ignoredVetRules, loadedCfg.Vetting.IgnoredRules...)
 	}
 
+	// 3a. Enforce BONJOSKI_POLICY_AIRLOCK fail-closed across MCP invocations.
+	if activePolicy, policyActive, pErr := epvp.LoadFromEnv(); pErr != nil {
+		rcptID, rcptErr := emitExecReceipt(VerdictDeny, "AIRLOCK_POLICY_INVALID", ExitPolicyDeny, airgap, 0)
+		if rcptErr != nil {
+			return receiptErrorResult(rcptErr), nil
+		}
+		return NewUBMCPErrorResult(&UBMCPError{
+			Code:           "AIRLOCK_POLICY_INVALID",
+			ExitCode:       ExitPolicyDeny,
+			Retryable:      false,
+			Summary:        "BONJOSKI_POLICY_AIRLOCK failed fail-closed PPMS v1 schema validation.",
+			RemediationCmd: "airlock policy validate --stdin",
+			Why:            "Airlock refuses execution when BONJOSKI_POLICY_AIRLOCK is invalid.",
+			DeepWhy:        pErr.Error(),
+			ReceiptID:      rcptID,
+			References:     []string{"https://github.com/bonjoski/airlock/blob/main/README.md"},
+		}), nil
+	} else if policyActive {
+		cfgMode := ""
+		if loadedCfg != nil {
+			cfgMode = string(loadedCfg.Mode)
+		}
+		if pErr := activePolicy.CheckRun(epvp.RunCheckRequest{
+			ProfileName:       string(config.ProfileAgent),
+			ConfigMode:        cfgMode,
+			AllowDirectNet:    args.AllowNetwork,
+			HasAllowEgress:    len(args.AllowDomains) > 0,
+			HasLoopbackAllows: len(allowedLoopbackPorts) > 0 || len(allowedUnixSockets) > 0,
+			KeepEnv:           keptEnvVars,
+			WorkspaceRoot:     workspaceRoot,
+			ExplicitWorkspace: args.Workspace != "",
+		}); pErr != nil {
+			rcptID, rcptErr := emitExecReceipt(VerdictDeny, "AIRLOCK_POLICY_BLOCK", ExitPolicyDeny, airgap, 0)
+			if rcptErr != nil {
+				return receiptErrorResult(rcptErr), nil
+			}
+			return NewUBMCPErrorResult(&UBMCPError{
+				Code:           "AIRLOCK_POLICY_BLOCK",
+				ExitCode:       ExitPolicyDeny,
+				Retryable:      false,
+				Summary:        pErr.Error(),
+				RemediationCmd: "airlock policy manifest",
+				Why:            "BONJOSKI_POLICY_AIRLOCK enforces fail-closed sandbox profile, egress, and environment boundaries.",
+				ReceiptID:      rcptID,
+				References:     []string{"https://github.com/bonjoski/airlock/blob/main/README.md"},
+			}), nil
+		}
+		if activePolicy.BlockLoopbackNet {
+			antiLoopback = true
+			allowedLoopbackPorts = nil
+			allowedUnixSockets = nil
+		}
+		if activePolicy.DenyNetworkEgress {
+			airgap = true
+			args.AllowNetwork = false
+			extraDomains = nil
+			allowedLoopbackPorts = nil
+			allowedUnixSockets = nil
+		}
+		if activePolicy.StrictHome {
+			strictHome = true
+		}
+		if len(activePolicy.RestrictedPaths) > 0 {
+			extraDenyRead = append(extraDenyRead, activePolicy.RestrictedPaths...)
+			extraDenyWrite = append(extraDenyWrite, activePolicy.RestrictedPaths...)
+		}
+		if len(activePolicy.StripEnvVars) > 0 {
+			deniedEnvVars = append(deniedEnvVars, activePolicy.StripEnvVars...)
+		}
+		if activePolicy.ProfileMode == "read-only" && workspaceRoot != "" {
+			canonWS := workspaceRoot
+			if resWS, rErr := filepath.EvalSymlinks(workspaceRoot); rErr == nil && resWS != "" {
+				canonWS = resWS
+			}
+			extraDenyWrite = append(extraDenyWrite, canonWS)
+			extraAllowWrite = nil
+		}
+	}
+
 	// 3b. Redeem Opaque Secret Leases via Locksmith UDS (zero raw secrets exposed to LLM)
 	var redeemed []redeemedLease
 	var injectedEnv []string
@@ -476,6 +559,23 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 				}), nil
 			}
 			defer cleanup()
+			if env.IsDenied(envVar, deniedEnvVars) {
+				clear(secretBytes)
+				rcptID, rcptErr := emitExecReceipt(VerdictDeny, "AIRLOCK_POLICY_BLOCK", ExitPolicyDeny, airgap, 0)
+				if rcptErr != nil {
+					return receiptErrorResult(rcptErr), nil
+				}
+				return NewUBMCPErrorResult(&UBMCPError{
+					Code:           "AIRLOCK_POLICY_BLOCK",
+					ExitCode:       ExitPolicyDeny,
+					Retryable:      false,
+					Summary:        "Secret lease blocked by BONJOSKI_POLICY_AIRLOCK strip_env_vars.",
+					RemediationCmd: "airlock policy manifest",
+					Why:            "Active BONJOSKI_POLICY_AIRLOCK strips this environment variable fail-closed.",
+					ReceiptID:      rcptID,
+					References:     []string{"https://github.com/bonjoski/airlock/blob/main/README.md"},
+				}), nil
+			}
 			redeemed = append(redeemed, redeemedLease{envVar: envVar, secret: secretBytes})
 			injectedEnv = append(injectedEnv, envVar+"="+string(secretBytes))
 		}
@@ -510,6 +610,7 @@ func (h *DefaultToolHandler) HandleExec(ctx context.Context, rawArgs json.RawMes
 		ExtraAllowWrite:      extraAllowWrite,
 		ExtraDenyRead:        extraDenyRead,
 		ExtraDenyWrite:       extraDenyWrite,
+		StrictHome:           strictHome,
 		NonInteractive:       true,
 		AuditLogger:          effectiveLogger,
 		VetEnabled:           vetEnabled,
@@ -910,17 +1011,41 @@ func (h *DefaultToolHandler) HandlePolicyCheck(ctx context.Context, rawArgs json
 		loadedCfg = config.DefaultConfig()
 	}
 
+	epvpPol, epvpActive, pErr := epvp.LoadFromEnv()
+	if pErr != nil {
+		return NewUBMCPErrorResult(&UBMCPError{
+			Code:           "AIRLOCK_POLICY_INVALID",
+			ExitCode:       ExitPolicyDeny,
+			Retryable:      false,
+			Summary:        "BONJOSKI_POLICY_AIRLOCK failed fail-closed PPMS v1 schema validation.",
+			RemediationCmd: "airlock policy validate --stdin",
+			Why:            "Airlock refuses policy checks when BONJOSKI_POLICY_AIRLOCK is invalid.",
+			DeepWhy:        pErr.Error(),
+			References:     []string{"https://github.com/bonjoski/airlock/blob/main/README.md"},
+		}), nil
+	}
+
 	issues := config.SanitizeAndEnforceGuardrails(loadedCfg)
 	var alertStrings []string
 	for _, issue := range issues {
 		alertStrings = append(alertStrings, fmt.Sprintf("[%s] %s: %s", issue.Severity, issue.Field, issue.Message))
 	}
 
+	effMode := string(loadedCfg.Mode)
+	effAirgap := loadedCfg.Network.Airgap
+	if epvpActive {
+		effMode = epvpPol.ProfileMode
+		if epvpPol.DenyNetworkEgress {
+			effAirgap = true
+		}
+		alertStrings = append(alertStrings, fmt.Sprintf("[POLICY] BONJOSKI_POLICY_AIRLOCK active (profile_mode=%s, deny_network_egress=%t)", epvpPol.ProfileMode, epvpPol.DenyNetworkEgress))
+	}
+
 	res := PolicyCheckResult{
 		ConfigFound:     configPath != "",
 		ConfigPath:      configPath,
-		Mode:            string(loadedCfg.Mode),
-		Airgap:          loadedCfg.Network.Airgap,
+		Mode:            effMode,
+		Airgap:          effAirgap,
 		GuardrailAlerts: alertStrings,
 	}
 
@@ -930,7 +1055,7 @@ func (h *DefaultToolHandler) HandlePolicyCheck(ctx context.Context, rawArgs json
 		allowed := false
 		reason := "Blocked: not present in allowed domains or airgap mode active"
 
-		if !loadedCfg.Network.Airgap {
+		if !effAirgap {
 			// Check standard baseline domains
 			baselineDomains := []string{
 				"registry.npmjs.org", "registry.yarnpkg.com", "pypi.org",
@@ -960,6 +1085,30 @@ func (h *DefaultToolHandler) HandlePolicyCheck(ctx context.Context, rawArgs json
 		forbiddenReason := ""
 		if isForbidden {
 			forbiddenReason = "Strictly blocked by Airlock Guardrail: sensitive secret or restricted system path."
+		} else if epvpActive {
+			homeDir, _ := os.UserHomeDir()
+			expandHome := func(p string) string {
+				t := strings.TrimSpace(p)
+				if t == "~" && homeDir != "" {
+					return filepath.Clean(homeDir)
+				}
+				if strings.HasPrefix(t, "~/") && homeDir != "" {
+					return filepath.Clean(filepath.Join(homeDir, t[2:]))
+				}
+				return filepath.Clean(t)
+			}
+			normTarget := expandHome(targetPath)
+			for _, rp := range epvpPol.RestrictedPaths {
+				normRP := expandHome(rp)
+				if normRP == "" {
+					continue
+				}
+				if strings.EqualFold(normRP, normTarget) || strings.HasPrefix(strings.ToLower(normTarget), strings.ToLower(strings.TrimSuffix(normRP, string(filepath.Separator)))+string(filepath.Separator)) {
+					isForbidden = true
+					forbiddenReason = "Strictly blocked by BONJOSKI_POLICY_AIRLOCK restricted_paths."
+					break
+				}
+			}
 		}
 
 		res.PathCheck = map[string]interface{}{
@@ -982,6 +1131,14 @@ func (h *DefaultToolHandler) HandlePolicyCheck(ctx context.Context, rawArgs json
 		reason := "Permitted if present in allowlist"
 		if forbidden {
 			reason = "Strictly stripped by Airlock Guardrail: Dynamic linker injection variable."
+		} else if epvpActive {
+			for _, sv := range epvpPol.StripEnvVars {
+				if strings.EqualFold(strings.TrimSpace(sv), envVar) {
+					forbidden = true
+					reason = "Strictly stripped by BONJOSKI_POLICY_AIRLOCK strip_env_vars."
+					break
+				}
+			}
 		}
 
 		res.EnvCheck = map[string]interface{}{

@@ -10,11 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/bonjoski/airlock/pkg/epvp"
 	"github.com/bonjoski/airlock/pkg/sandbox"
 )
 
@@ -239,6 +242,63 @@ func CreateLockfile(lockfilePath string, cmd []string) (*Lockfile, error) {
 	return lf, nil
 }
 
+// isLoopbackHostPort returns true if addr targets a loopback/unspecified host,
+// bare port, or non-canonical numeric/malformed endpoint (fail-closed).
+func isLoopbackHostPort(addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return false
+	}
+	if !strings.Contains(trimmed, ":") {
+		return true
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return true
+	}
+	host = strings.TrimRight(strings.Trim(host, "[]"), ".")
+	if host == "" {
+		return true
+	}
+	lowerHost := strings.ToLower(host)
+	if lowerHost == "localhost" || strings.HasSuffix(lowerHost, ".localhost") {
+		return true
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		u := addr.Unmap()
+		return u.IsLoopback() || u.IsUnspecified()
+	}
+	// Reject non-canonical numeric/short-form IPv4 literals (e.g. 127.1, 0177.0.0.1, 2130706433).
+	allNumericLabels := true
+	for _, lbl := range strings.Split(lowerHost, ".") {
+		if lbl == "" {
+			return true
+		}
+		if strings.HasPrefix(lbl, "0x") {
+			if len(lbl) == 2 {
+				return true
+			}
+			for _, r := range lbl[2:] {
+				if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+					allNumericLabels = false
+					break
+				}
+			}
+			continue
+		}
+		for _, r := range lbl {
+			if r < '0' || r > '9' {
+				allNumericLabels = false
+				break
+			}
+		}
+		if !allNumericLabels {
+			break
+		}
+	}
+	return allNumericLabels
+}
+
 // Launch prepares hermetic caching, verifies lockfile integrity, injects offline environment variables,
 // and spawns the MCP server within Airlock's Tier 1 kernel sandbox runner.
 func (l *Launcher) Launch(ctx context.Context, cmd []string) (int, error) {
@@ -246,10 +306,75 @@ func (l *Launcher) Launch(ctx context.Context, cmd []string) (int, error) {
 		return 1, ErrEmptyCommand
 	}
 
-	// 1. Intercept command and determine runtime type
+	// 1. Determine workspace root and enforce BONJOSKI_POLICY_AIRLOCK fail-closed BEFORE mutating caches/lockfiles.
+	workspaceRoot := l.cfg.Workspace
+	if workspaceRoot == "" {
+		if cwd, err := os.Getwd(); err == nil {
+			workspaceRoot = sandbox.FindWorkspaceRoot(cwd)
+		}
+	}
+
+	keepEnv := []string{
+		"npm_config_offline",
+		"npm_config_cache",
+		"PIP_NO_INDEX",
+		"UV_NO_SYNC",
+		"PIP_FIND_LINKS",
+		"UV_CACHE_DIR",
+	}
+
+	opts := sandbox.SandboxOpts{
+		Profile:       "mcp",
+		WorkspaceRoot: workspaceRoot,
+		CacheDir:      l.cfg.CacheDir,
+		AllowNetwork:  l.cfg.AllowNetwork,
+		KeepEnv:       keepEnv,
+		Stdin:         l.cfg.Stdin,
+		Stdout:        l.cfg.Stdout,
+		Stderr:        l.cfg.Stderr,
+	}
+
+	if activePolicy, policyActive, pErr := epvp.LoadFromEnv(); pErr != nil {
+		return 30, pErr
+	} else if policyActive {
+		if pErr := activePolicy.CheckRun(epvp.RunCheckRequest{
+			ProfileName:       "mcp",
+			HasAllowEgress:    l.cfg.AllowNetwork != "",
+			HasLoopbackAllows: isLoopbackHostPort(l.cfg.AllowNetwork),
+			KeepEnv:           keepEnv,
+			WorkspaceRoot:     workspaceRoot,
+			ExplicitWorkspace: l.cfg.Workspace != "",
+		}); pErr != nil {
+			return 30, pErr
+		}
+		opts.AntiLoopback = activePolicy.BlockLoopbackNet
+		if activePolicy.DenyNetworkEgress {
+			opts.Airgap = true
+			opts.AllowNetwork = ""
+		}
+		if activePolicy.StrictHome {
+			opts.StrictHome = true
+		}
+		if len(activePolicy.RestrictedPaths) > 0 {
+			opts.ExtraDenyRead = append(opts.ExtraDenyRead, activePolicy.RestrictedPaths...)
+			opts.ExtraDenyWrite = append(opts.ExtraDenyWrite, activePolicy.RestrictedPaths...)
+		}
+		if len(activePolicy.StripEnvVars) > 0 {
+			opts.DenyEnv = append(opts.DenyEnv, activePolicy.StripEnvVars...)
+		}
+		if activePolicy.ProfileMode == "read-only" && workspaceRoot != "" {
+			canonWS := workspaceRoot
+			if resWS, rErr := filepath.EvalSymlinks(workspaceRoot); rErr == nil && resWS != "" {
+				canonWS = resWS
+			}
+			opts.ExtraDenyWrite = append(opts.ExtraDenyWrite, canonWS)
+		}
+	}
+
+	// 2. Intercept command and determine runtime type
 	cmdType := DetectCommandType(cmd)
 
-	// 2. Lockfile integrity check or auto-freeze
+	// 3. Lockfile integrity check or auto-freeze
 	bundleHash := ComputeBundleFingerprint(cmd)
 	serverCacheDir := filepath.Join(l.cfg.CacheDir, bundleHash)
 
@@ -271,44 +396,16 @@ func (l *Launcher) Launch(ctx context.Context, cmd []string) (int, error) {
 		}
 	}
 
-	// 3. Inject offline execution environment variables to prevent runtime transitive resolution drift
+	// 4. Inject offline execution environment variables to prevent runtime transitive resolution drift
 	offlineEnv := GetOfflineEnv(cmdType, l.cfg.CacheDir)
+	opts.ExtraEnv = offlineEnv
+	opts.ExtraAllowRead = []string{l.cfg.CacheDir, serverCacheDir}
 
 	// Ensure cache subdirectories exist
 	_ = os.MkdirAll(filepath.Join(l.cfg.CacheDir, "npm"), 0755)
 	_ = os.MkdirAll(filepath.Join(l.cfg.CacheDir, "wheels"), 0755)
 	_ = os.MkdirAll(filepath.Join(l.cfg.CacheDir, "uv"), 0755)
 	_ = os.MkdirAll(serverCacheDir, 0755)
-
-	// 4. Configure Tier 1 Sandbox Runner Options
-	workspaceRoot := l.cfg.Workspace
-	if workspaceRoot == "" {
-		if cwd, err := os.Getwd(); err == nil {
-			workspaceRoot = sandbox.FindWorkspaceRoot(cwd)
-		}
-	}
-
-	keepEnv := []string{
-		"npm_config_offline",
-		"npm_config_cache",
-		"PIP_NO_INDEX",
-		"UV_NO_SYNC",
-		"PIP_FIND_LINKS",
-		"UV_CACHE_DIR",
-	}
-
-	opts := sandbox.SandboxOpts{
-		Profile:        "mcp",
-		WorkspaceRoot:  workspaceRoot,
-		CacheDir:       l.cfg.CacheDir,
-		AllowNetwork:   l.cfg.AllowNetwork,
-		ExtraEnv:       offlineEnv,
-		KeepEnv:        keepEnv,
-		ExtraAllowRead: []string{l.cfg.CacheDir, serverCacheDir},
-		Stdin:          l.cfg.Stdin,
-		Stdout:         l.cfg.Stdout,
-		Stderr:         l.cfg.Stderr,
-	}
 
 	// 5. Execute within Tier 1 Sandbox Engine
 	engine, err := l.engineLoader(opts)

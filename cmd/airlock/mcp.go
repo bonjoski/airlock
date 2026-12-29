@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 
+	"github.com/bonjoski/airlock/pkg/epvp"
 	"github.com/bonjoski/airlock/pkg/mcp"
 	"github.com/bonjoski/airlock/pkg/ux"
 	"github.com/bonjoski/airlock/pkg/version"
@@ -89,6 +91,25 @@ func runMCPWrap(args []string, stdout, stderr io.Writer) int {
 
 	exitCode, err := launcher.Launch(context.Background(), cmdArgs)
 	if err != nil {
+		if exitCode == ux.ExitPolicyBlocked {
+			field := "$"
+			var pe *epvp.PolicyError
+			if errors.As(err, &pe) && pe.Field != "" {
+				field = pe.Field
+			}
+			ffe := &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_POLICY_BLOCK",
+				EnvVar:         epvp.PolicyEnvVar,
+				Field:          field,
+				Summary:        ux.SanitizeSingleLine(err.Error()),
+				RemediationCmd: "airlock policy validate --stdin",
+				WhyOneLiner:    "BONJOSKI_POLICY_AIRLOCK enforces fail-closed sandbox boundaries for `airlock mcp wrap`.",
+				ExitCode:       ux.ExitPolicyBlocked,
+			}
+			_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+			return ux.ExitPolicyBlocked
+		}
 		fmt.Fprintf(stderr, "airlock mcp wrap: %v\n", err)
 		return exitCode
 	}

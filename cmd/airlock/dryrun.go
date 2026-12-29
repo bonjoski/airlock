@@ -336,6 +336,7 @@ func renderLandlockDryRunSummary(wsRoot, scratchDir, homeDir string, opts sandbo
 		UserHome:        homeDir,
 		ExtraAllowRead:  opts.ExtraAllowRead,
 		ExtraAllowWrite: opts.ExtraAllowWrite,
+		ExtraDenyRead:   opts.ExtraDenyRead,
 	}
 	var rs *landlock.Ruleset
 	if isUntrusted {
@@ -353,6 +354,9 @@ func renderLandlockDryRunSummary(wsRoot, scratchDir, homeDir string, opts sandbo
 	}
 	for _, deny := range rs.DenyPaths {
 		sb.WriteString(fmt.Sprintf("deny path=%s\n", deny))
+	}
+	for _, denyW := range opts.ExtraDenyWrite {
+		sb.WriteString(fmt.Sprintf("deny_write path=%s\n", denyW))
 	}
 	return sb.String()
 }

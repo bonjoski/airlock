@@ -633,7 +633,9 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 			if cleaned == "" {
 				continue
 			}
-			if strings.HasPrefix(cleaned, "~/") {
+			if cleaned == "~" {
+				cleaned = filepath.ToSlash(rawUserHome)
+			} else if strings.HasPrefix(cleaned, "~/") {
 				if strings.Contains(cleaned, "\\") {
 					return nil, fmt.Errorf("seatbelt: tilde path %q contains disallowed backslash separator", raw)
 				}
@@ -676,11 +678,41 @@ func (g *ProfileGenerator) Generate(p Params) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rawExtraDenyRead, err := expandRawPaths(p.ExtraDenyRead)
+	expandDenyPaths := func(paths []string) ([]string, error) {
+		base, err := expandRawPaths(paths)
+		if err != nil {
+			return nil, err
+		}
+		var out []string
+		seen := make(map[string]bool, len(base)*3)
+		addVariant := func(candidate string) {
+			if candidate == "" || seen[candidate] {
+				return
+			}
+			seen[candidate] = true
+			out = append(out, candidate)
+		}
+		for _, p0 := range base {
+			addVariant(p0)
+			res := resolveBestEffort(p0)
+			addVariant(res)
+			if runtime.GOOS == "darwin" {
+				for _, c := range []string{p0, res} {
+					if strings.HasPrefix(c, "/Users/") {
+						addVariant(path.Join("/System/Volumes/Data", filepath.ToSlash(c)))
+					} else if strings.HasPrefix(c, "/System/Volumes/Data/Users/") {
+						addVariant(strings.TrimPrefix(filepath.ToSlash(c), "/System/Volumes/Data"))
+					}
+				}
+			}
+		}
+		return out, nil
+	}
+	rawExtraDenyRead, err := expandDenyPaths(p.ExtraDenyRead)
 	if err != nil {
 		return "", err
 	}
-	rawExtraDenyWrite, err := expandRawPaths(p.ExtraDenyWrite)
+	rawExtraDenyWrite, err := expandDenyPaths(p.ExtraDenyWrite)
 	if err != nil {
 		return "", err
 	}

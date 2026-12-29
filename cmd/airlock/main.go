@@ -18,6 +18,7 @@ import (
 	"github.com/bonjoski/airlock/pkg/audit"
 	"github.com/bonjoski/airlock/pkg/bridge"
 	"github.com/bonjoski/airlock/pkg/config"
+	"github.com/bonjoski/airlock/pkg/epvp"
 	"github.com/bonjoski/airlock/pkg/interactive"
 	"github.com/bonjoski/airlock/pkg/profile"
 	"github.com/bonjoski/airlock/pkg/pty"
@@ -37,6 +38,11 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		ux.RenderRootHelp(stdout, false)
 		return ux.ExitUsage
+	}
+
+	activePolicy, policyActive, preCode := startupPolicyPreflight(args, stderr)
+	if preCode != 0 {
+		return preCode
 	}
 
 	firstArg := args[0]
@@ -78,7 +84,7 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 	case "completion":
 		return runCompletion(args[1:], stdout, stderr)
 	case "run", "exec":
-		return runExec(args[1:], stdout, stderr)
+		return runExecWithPolicy(args[1:], stdout, stderr, activePolicy, policyActive)
 	default:
 		// Intercept unknown leading -*/--* flags before direct shorthand fallthrough
 		// to `airlock run`, while preserving valid shorthand like `airlock --airgap npm test`.
@@ -90,8 +96,97 @@ func dispatch(args []string, stdout, stderr io.Writer) int {
 			}
 		}
 		// Direct shorthand: airlock npm install, airlock --airgap npm install
-		return runExec(args, stdout, stderr)
+		return runExecWithPolicy(args, stdout, stderr, activePolicy, policyActive)
 	}
+}
+
+func isPolicyExemptCommand(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	cmd := args[0]
+	var sub string
+	if len(args) > 1 {
+		sub = args[1]
+	}
+	switch cmd {
+	case "help", "-h", "--help", "version", "-v", "--version", "doctor":
+		return true
+	case "policy":
+		return sub == "manifest" || sub == "validate" || sub == "help" || sub == "-h" || sub == "--help"
+	}
+	if len(args) == 2 && (sub == "-h" || sub == "--help") {
+		switch cmd {
+		case "run", "exec", "init", "config", "profile", "profiles", "audit", "shim", "mcp", "vet", "explain", "gc", "completion":
+			return true
+		}
+	}
+	if len(args) == 3 && !strings.HasPrefix(sub, "-") && (args[2] == "-h" || args[2] == "--help") {
+		switch cmd {
+		case "mcp":
+			return sub == "wrap"
+		case "config":
+			return sub == "validate" || sub == "show"
+		case "profile", "profiles":
+			return sub == "list" || sub == "show" || sub == "diff"
+		case "audit":
+			return sub == "list" || sub == "tail" || sub == "stats" || sub == "export" || sub == "prune"
+		case "shim":
+			return sub == "install" || sub == "uninstall" || sub == "list" || sub == "status"
+		}
+	}
+	return false
+}
+
+func wantsStartupJSON(args []string, stderr io.Writer) bool {
+	if argsWantJSON(args) {
+		return true
+	}
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--json=false" || a == "-json=false" || a == "-j=false" || a == "--json=0" || a == "-json=0" || a == "-j=0" {
+			return false
+		}
+	}
+	if f, ok := stderr.(*os.File); ok {
+		if fi, err := f.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func renderInvalidPolicyError(args []string, stderr io.Writer, pErr error) int {
+	field := "$"
+	var pe *epvp.PolicyError
+	if errors.As(pErr, &pe) && pe.Field != "" {
+		field = pe.Field
+	}
+	ffe := &ux.FixForwardError{
+		Tool:           "airlock",
+		Code:           "AIRLOCK_POLICY_INVALID",
+		EnvVar:         epvp.PolicyEnvVar,
+		Field:          field,
+		Summary:        ux.SanitizeSingleLine(pErr.Error()),
+		RemediationCmd: "airlock policy validate --stdin",
+		WhyOneLiner:    "BONJOSKI_POLICY_AIRLOCK failed fail-closed PPMS v1 schema validation at startup.",
+		ExitCode:       ux.ExitPolicyBlocked,
+	}
+	_ = ffe.Render(stderr, wantsStartupJSON(args, stderr), argsWantWhy(args))
+	return ux.ExitPolicyBlocked
+}
+
+func startupPolicyPreflight(args []string, stderr io.Writer) (epvp.Policy, bool, int) {
+	if isPolicyExemptCommand(args) {
+		return epvp.DefaultPolicy(), false, 0
+	}
+	pol, active, pErr := epvp.LoadFromEnv()
+	if pErr != nil {
+		return epvp.Policy{}, false, renderInvalidPolicyError(args, stderr, pErr)
+	}
+	return pol, active, 0
 }
 
 type runFlagOptions struct {
@@ -530,6 +625,14 @@ func detectProjectType(dir string) string {
 }
 
 func runExec(args []string, stdout, stderr io.Writer) int {
+	activePolicy, policyActive, pErr := epvp.LoadFromEnv()
+	if pErr != nil {
+		return renderInvalidPolicyError(args, stderr, pErr)
+	}
+	return runExecWithPolicy(args, stdout, stderr, activePolicy, policyActive)
+}
+
+func runExecWithPolicy(args []string, stdout, stderr io.Writer, activePolicy epvp.Policy, policyActive bool) int {
 	fs, fopts := newRunFlagSet()
 
 	flagArgs, cmdArgs := splitFlagAndCmdArgs(args, fs)
@@ -872,6 +975,78 @@ func runExec(args []string, stdout, stderr io.Writer) int {
 			if trimmed := strings.TrimSpace(s); trimmed != "" {
 				secretsToLease = append(secretsToLease, trimmed)
 			}
+		}
+	}
+
+	if policyActive {
+		cfgMode := ""
+		if loadedCfg != nil {
+			cfgMode = string(loadedCfg.Mode)
+		}
+		if pErr := activePolicy.CheckRun(epvp.RunCheckRequest{
+			ProfileName:       profileName,
+			ConfigMode:        cfgMode,
+			AllowDirectNet:    allowDirectNet,
+			HasAllowEgress:    allowEgress != "" || allowDomains != "",
+			HasEgressPreset:   egressPreset != "",
+			HasKeylessProxy:   validatedKeylessProxy != "",
+			HasLoopbackAllows: validatedKeylessProxy != "" || len(allowedLoopbackPorts) > 0 || len(allowedUnixSockets) > 0,
+			NoVet:             noVet,
+			KeepEnv:           keptEnvVars,
+			LeasedSecrets:     secretsToLease,
+			WorkspaceRoot:     resolvedWorkspace,
+			ExplicitWorkspace: workspace != "",
+		}); pErr != nil {
+			field := "$"
+			var pe *epvp.PolicyError
+			if errors.As(pErr, &pe) && pe.Field != "" {
+				field = pe.Field
+			}
+			ffe := &ux.FixForwardError{
+				Tool:           "airlock",
+				Code:           "AIRLOCK_POLICY_BLOCK",
+				EnvVar:         epvp.PolicyEnvVar,
+				Field:          field,
+				Summary:        ux.SanitizeSingleLine(pErr.Error()),
+				RemediationCmd: "airlock run --profile strict --dry-run --json -- true",
+				WhyOneLiner:    "BONJOSKI_POLICY_AIRLOCK enforces fail-closed sandbox profile, egress, and environment boundaries.",
+				ExitCode:       ux.ExitPolicyBlocked,
+			}
+			_ = ffe.Render(stderr, effectiveJSON || wantsStartupJSON(args, stderr), showWhy)
+			return ux.ExitPolicyBlocked
+		}
+		if activePolicy.BlockLoopbackNet {
+			antiLoopback = true
+			validatedKeylessProxy = ""
+			allowedLoopbackPorts = nil
+			allowedUnixSockets = nil
+		}
+		if activePolicy.DenyNetworkEgress {
+			airgap = true
+			allowDirectNet = false
+			extraDomains = nil
+			egressHosts = nil
+			validatedKeylessProxy = ""
+			allowedLoopbackPorts = nil
+			allowedUnixSockets = nil
+		}
+		if activePolicy.StrictHome {
+			strictHome = true
+		}
+		if len(activePolicy.RestrictedPaths) > 0 {
+			extraDenyRead = append(extraDenyRead, activePolicy.RestrictedPaths...)
+			extraDenyWrite = append(extraDenyWrite, activePolicy.RestrictedPaths...)
+		}
+		if len(activePolicy.StripEnvVars) > 0 {
+			deniedEnvVars = append(deniedEnvVars, activePolicy.StripEnvVars...)
+		}
+		if activePolicy.ProfileMode == "read-only" && resolvedWorkspace != "" {
+			canonWS := resolvedWorkspace
+			if resWS, rErr := filepath.EvalSymlinks(resolvedWorkspace); rErr == nil && resWS != "" {
+				canonWS = resWS
+			}
+			extraDenyWrite = append(extraDenyWrite, canonWS)
+			extraAllowWrite = nil
 		}
 	}
 

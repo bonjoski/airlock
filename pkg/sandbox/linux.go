@@ -330,10 +330,28 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		chdirTarget = l.opts.WorkingDir
 	}
 
-	// Workspace Root Mount (Read-Write for builds and installs)
+	// Workspace Root Mount (Read-Write by default, or Read-Only if denied write by policy)
+	wsBindFlag := "--bind"
+	wsResolved := resolveBestEffort(l.opts.WorkspaceRoot)
+	for _, dw := range l.opts.ExtraDenyWrite {
+		cleanedDW := strings.TrimSpace(dw)
+		if cleanedDW == "" {
+			continue
+		}
+		if cleanedDW == "~" && userHome != "" {
+			cleanedDW = userHome
+		} else if strings.HasPrefix(cleanedDW, "~/") && userHome != "" {
+			cleanedDW = filepath.Join(userHome, cleanedDW[2:])
+		}
+		dwRes := resolveBestEffort(cleanedDW)
+		if dwRes == wsResolved || isSubpath(dwRes, wsResolved) {
+			wsBindFlag = "--ro-bind"
+			break
+		}
+	}
 	args = append(args,
 		"--dir", l.opts.WorkspaceRoot,
-		"--bind", l.opts.WorkspaceRoot, l.opts.WorkspaceRoot,
+		wsBindFlag, l.opts.WorkspaceRoot, l.opts.WorkspaceRoot,
 		"--chdir", chdirTarget,
 	)
 
@@ -429,7 +447,9 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		if cleaned == "" {
 			continue
 		}
-		if strings.HasPrefix(cleaned, "~/") && userHome != "" {
+		if cleaned == "~" && userHome != "" {
+			cleaned = userHome
+		} else if strings.HasPrefix(cleaned, "~/") && userHome != "" {
 			cleaned = filepath.Join(userHome, cleaned[2:])
 		}
 		if err := validateExtraPath(p, cleaned, false, false); err != nil {
@@ -469,7 +489,9 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 		if cleaned == "" {
 			continue
 		}
-		if strings.HasPrefix(cleaned, "~/") && userHome != "" {
+		if cleaned == "~" && userHome != "" {
+			cleaned = userHome
+		} else if strings.HasPrefix(cleaned, "~/") && userHome != "" {
 			cleaned = filepath.Join(userHome, cleaned[2:])
 		}
 		if err := validateExtraPath(p, cleaned, false, true); err != nil {
@@ -530,6 +552,21 @@ func (l *LinuxEngine) BuildBwrapArgs(sc scratch.Manager, seccompFile *os.File, u
 	maskTargets := []string{
 		"/var/run/docker.sock",
 		"/run/docker.sock",
+	}
+	for _, dr := range l.opts.ExtraDenyRead {
+		cleaned := strings.TrimSpace(dr)
+		if cleaned == "" {
+			continue
+		}
+		if cleaned == "~" && userHome != "" {
+			cleaned = userHome
+		} else if strings.HasPrefix(cleaned, "~/") && userHome != "" {
+			cleaned = filepath.Join(userHome, cleaned[2:])
+		}
+		maskTargets = append(maskTargets, cleaned)
+		if resolved := resolveBestEffort(cleaned); resolved != "" && resolved != cleaned {
+			maskTargets = append(maskTargets, resolved)
+		}
 	}
 	if userHome != "" {
 		maskTargets = append(maskTargets,
@@ -828,6 +865,9 @@ func (l *LinuxEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	if len(l.opts.LeasedSecrets) > 0 {
 		lsClient := secrets.NewLocksmithClient(l.opts.LocksmithSocket)
 		for _, secretName := range l.opts.LeasedSecrets {
+			if env.IsDenied(secretName, l.opts.DenyEnv) {
+				return 1, fmt.Errorf("sandbox: refusing to lease denied environment variable %q", secretName)
+			}
 			resp, cleanup, leaseErr := lsClient.RequestLease(ctx, secretName, 5*time.Minute, l.opts.SessionTicket)
 			if leaseErr != nil {
 				return 1, fmt.Errorf("sandbox: failed to lease secret %q from Locksmith: %w", secretName, leaseErr)
@@ -841,6 +881,9 @@ func (l *LinuxEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	for _, envVar := range l.opts.ExtraEnv {
 		if idx := strings.Index(envVar, "="); idx != -1 {
 			k := envVar[:idx]
+			if env.IsDenied(k, l.opts.DenyEnv) {
+				continue
+			}
 			prefix := k + "="
 			replaced := false
 			for i, existing := range sanitizedEnv {
