@@ -359,3 +359,21 @@ func FuzzLoadFromEnvValue(f *testing.F) {
 		}
 	})
 }
+
+func TestValidateAirlockSemantics_FailClosedOnMalformedJSON(t *testing.T) {
+	// Zero-width space and BOM must be rejected in restricted_paths and allowed_worktree_dirs.
+	for _, raw := range []string{
+		`{"profile_mode":"strict","restricted_paths":["~/.ssh\u200b"]}`,
+		`{"profile_mode":"strict","restricted_paths":["\ufeff~/.aws"]}`,
+		`{"profile_mode":"strict","allowed_worktree_dirs":["foo\u200bbar"]}`,
+	} {
+		errs, _ := ValidatePolicyBlock([]byte(raw))
+		if len(errs) == 0 {
+			t.Errorf("expected invisible control char rejection for %s", raw)
+		}
+	}
+	errs, _ := validateAirlockSemantics([]byte(`{invalid`))
+	if len(errs) == 0 || errs[0].Code != "MALFORMED_JSON" {
+		t.Fatalf("expected MALFORMED_JSON from validateAirlockSemantics, got %+v", errs)
+	}
+}

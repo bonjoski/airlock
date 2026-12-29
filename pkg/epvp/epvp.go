@@ -14,29 +14,30 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
+	"sync"
+
+	kitepvp "github.com/bonjoski/kit/epvp"
 )
 
 const (
 	// ProtocolVersion is the supported EPVP wire protocol version.
-	ProtocolVersion = "1.0"
+	ProtocolVersion = kitepvp.ProtocolVersion
 	// ToolName is the canonical Airlock tool identifier.
 	ToolName = "airlock"
 	// PolicyEnvVar is the ambient environment variable carrying the effective policy JSON.
 	PolicyEnvVar = "BONJOSKI_POLICY_AIRLOCK"
 	// MaxEnvPolicyBytes caps BONJOSKI_POLICY_AIRLOCK at 64 KiB.
-	MaxEnvPolicyBytes = 64 << 10
+	MaxEnvPolicyBytes = kitepvp.MaxEnvPolicyBytes
 	// MaxRequestBytes caps incoming EPVP stdin payloads at 64 KiB.
-	MaxRequestBytes = MaxEnvPolicyBytes
+	MaxRequestBytes = kitepvp.MaxRequestBytes
 	// MaxArrayItems caps per-field list lengths to prevent resource exhaustion.
-	MaxArrayItems = 256
+	MaxArrayItems = kitepvp.MaxArrayItems
 	// MaxItemLength caps per-element string length.
-	MaxItemLength = 512
+	MaxItemLength = kitepvp.MaxStringLen
 )
 
 // ErrPolicyInvalid is returned when BONJOSKI_POLICY_AIRLOCK fails fail-closed validation.
@@ -66,46 +67,16 @@ var embeddedManifest []byte
 var (
 	reSyscallName = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 	reEnvVarName  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)
-	validProfiles = map[string]struct{}{
-		"strict":     {},
-		"read-only":  {},
-		"permissive": {},
-	}
-	allowedPolicyFields = map[string]struct{}{
-		"profile_mode":          {},
-		"blocked_syscalls":      {},
-		"restricted_paths":      {},
-		"allowed_worktree_dirs": {},
-		"block_loopback_net":    {},
-		"deny_network_egress":   {},
-		"strict_home":           {},
-		"max_startup_ms":        {},
-		"strip_env_vars":        {},
-	}
 )
 
 // Request is the EPVP v1 validation request envelope.
-type Request struct {
-	ProtocolVersion string          `json:"protocol_version"`
-	Tool            string          `json:"tool"`
-	Policy          json.RawMessage `json:"policy"`
-}
+type Request = kitepvp.Request
 
 // ValidationError describes a single fail-closed policy violation without echoing raw policy values.
-type ValidationError struct {
-	Field   string `json:"field"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
+type ValidationError = kitepvp.ValidationError
 
 // Response is the EPVP v1 validation response envelope.
-type Response struct {
-	ProtocolVersion string            `json:"protocol_version"`
-	Tool            string            `json:"tool"`
-	Valid           bool              `json:"valid"`
-	Errors          []ValidationError `json:"errors,omitempty"`
-	Warnings        []string          `json:"warnings,omitempty"`
-}
+type Response = kitepvp.Response
 
 // Policy represents the effective runtime policy for Airlock.
 type Policy struct {
@@ -318,11 +289,25 @@ func expandUserHome(p string) string {
 	return p
 }
 
+var (
+	validatorOnce sync.Once
+	validatorInst *kitepvp.Validator
+)
+
+func validator() *kitepvp.Validator {
+	validatorOnce.Do(func() {
+		v, err := kitepvp.NewValidator(ToolName, embeddedManifest)
+		if err != nil {
+			panic("epvp: corrupt embedded policy.manifest.json: " + err.Error())
+		}
+		validatorInst = v
+	})
+	return validatorInst
+}
+
 // ManifestBytes returns a copy of Airlock's embedded canonical PPMS v1 manifest.
 func ManifestBytes() []byte {
-	out := make([]byte, len(embeddedManifest))
-	copy(out, embeddedManifest)
-	return out
+	return validator().ManifestBytes()
 }
 
 // LoadFromEnv reads and strictly validates BONJOSKI_POLICY_AIRLOCK if set.
@@ -338,37 +323,21 @@ func LoadFromEnvValue(raw string, isSet bool) (Policy, bool, error) {
 	if !isSet {
 		return DefaultPolicy(), false, nil
 	}
-	if len(raw) > MaxEnvPolicyBytes {
-		return Policy{}, true, &PolicyError{
-			Field:   "$",
-			Code:    "PAYLOAD_TOO_LARGE",
-			Message: fmt.Sprintf("%s exceeds %d byte cap", PolicyEnvVar, MaxEnvPolicyBytes),
-		}
-	}
-	if strings.TrimSpace(raw) == "" {
-		return Policy{}, true, &PolicyError{
-			Field:   "$",
-			Code:    "EMPTY_INPUT",
-			Message: fmt.Sprintf("%s is set but empty", PolicyEnvVar),
-		}
-	}
-
-	errs, _ := ValidatePolicyBlock([]byte(raw))
-	if len(errs) > 0 {
-		return Policy{}, true, &PolicyError{
-			Field:   errs[0].Field,
-			Code:    errs[0].Code,
-			Message: errs[0].Message,
-		}
-	}
-
 	pol := DefaultPolicy()
-	if err := json.Unmarshal([]byte(raw), &pol); err != nil {
-		return Policy{}, true, &PolicyError{
-			Field:   "$",
-			Code:    "MALFORMED_JSON",
-			Message: "failed to decode policy object",
+	if _, err := validator().LoadEnvValueInto(raw, true, &pol); err != nil {
+		var pe *kitepvp.PolicyError
+		if errors.As(err, &pe) {
+			field := pe.Field
+			if pe.Code == "UNKNOWN_FIELD" {
+				field = "$"
+			}
+			return Policy{}, true, &PolicyError{Field: field, Code: pe.Code, Message: pe.Message}
 		}
+		return Policy{}, true, &PolicyError{Field: "$", Code: "MALFORMED_JSON", Message: "failed to decode policy object"}
+	}
+	errs, _ := validateAirlockSemantics([]byte(raw))
+	if len(errs) > 0 {
+		return Policy{}, true, &PolicyError{Field: errs[0].Field, Code: errs[0].Code, Message: errs[0].Message}
 	}
 	return pol, true, nil
 }
@@ -382,151 +351,48 @@ func DecodePolicyBlock(raw []byte) (Policy, error) {
 // ValidateReader reads an EPVP v1 JSON request from r and validates the Airlock policy block.
 // It always returns a structured Response; callers should exit non-zero whenever !resp.Valid.
 func ValidateReader(r io.Reader) Response {
-	resp := Response{
-		ProtocolVersion: ProtocolVersion,
-		Tool:            ToolName,
-		Valid:           false,
-	}
-
+	resp := Response{ProtocolVersion: ProtocolVersion, Tool: ToolName}
 	if r == nil {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "$",
-			Code:    "EMPTY_INPUT",
-			Message: "validation input stream is nil",
-		})
+		resp.Errors = []ValidationError{{Field: "$", Code: "EMPTY_INPUT", Message: "validation input stream is nil"}}
 		return resp
 	}
-
-	limited := io.LimitReader(r, MaxRequestBytes+1)
-	raw, err := io.ReadAll(limited)
+	raw, err := io.ReadAll(io.LimitReader(r, MaxRequestBytes+1))
 	if err != nil {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "$",
-			Code:    "READ_ERROR",
-			Message: "failed to read validation request",
-		})
+		resp.Errors = []ValidationError{{Field: "$", Code: "READ_ERROR", Message: "failed to read validation request"}}
 		return resp
 	}
-	if len(raw) == 0 || len(bytes.TrimSpace(raw)) == 0 {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "$",
-			Code:    "EMPTY_INPUT",
-			Message: "empty validation payload",
-		})
+	if len(bytes.TrimSpace(raw)) == 0 {
+		resp.Errors = []ValidationError{{Field: "$", Code: "EMPTY_INPUT", Message: "empty validation payload"}}
 		return resp
 	}
 	if len(raw) > MaxRequestBytes {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "$",
-			Code:    "PAYLOAD_TOO_LARGE",
-			Message: fmt.Sprintf("validation payload exceeds maximum size of %d bytes", MaxRequestBytes),
-		})
+		resp.Errors = []ValidationError{{Field: "$", Code: "PAYLOAD_TOO_LARGE", Message: fmt.Sprintf("validation payload exceeds maximum size of %d bytes", MaxRequestBytes)}}
 		return resp
 	}
-
 	return ValidateBytes(raw)
 }
 
 // ValidateBytes validates a raw JSON EPVP v1 request payload.
 func ValidateBytes(raw []byte) Response {
-	resp := Response{
-		ProtocolVersion: ProtocolVersion,
-		Tool:            ToolName,
-		Valid:           false,
-	}
-
-	if len(raw) > MaxRequestBytes {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "$",
-			Code:    "PAYLOAD_TOO_LARGE",
-			Message: fmt.Sprintf("validation payload exceeds maximum size of %d bytes", MaxRequestBytes),
-		})
+	resp := validator().ValidateBytes(raw)
+	redactUnknownFieldErrors(resp.Errors)
+	if len(resp.Errors) > 0 {
 		return resp
 	}
-
-	if err := rejectDuplicateJSONKeys(raw); err != nil {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "$",
-			Code:    "MALFORMED_JSON",
-			Message: "duplicate or malformed JSON keys in EPVP request",
-		})
-		return resp
-	}
-
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	dec.UseNumber()
-
 	var req Request
-	if err := dec.Decode(&req); err != nil {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "$",
-			Code:    "MALFORMED_JSON",
-			Message: "invalid EPVP request JSON",
-		})
+	if err := json.Unmarshal(raw, &req); err != nil {
+		resp.Errors = append(resp.Errors, ValidationError{Field: "$", Code: "MALFORMED_JSON", Message: "failed to decode validated EPVP request"})
+		resp.Valid = false
 		return resp
 	}
-
-	// Reject trailing JSON smuggling (e.g. "{...}{...}").
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "$",
-			Code:    "TRAILING_DATA",
-			Message: "unexpected trailing data after EPVP request JSON object",
-		})
-		return resp
-	}
-
-	if err := validateExactEnvelopeKeys(raw); err != nil {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "$",
-			Code:    "MALFORMED_JSON",
-			Message: "EPVP envelope keys must match canonical lowercase names",
-		})
-		return resp
-	}
-
-	if req.ProtocolVersion != ProtocolVersion {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "protocol_version",
-			Code:    "UNSUPPORTED_PROTOCOL",
-			Message: fmt.Sprintf("expected protocol_version %q", ProtocolVersion),
-		})
-	}
-	if req.Tool != ToolName {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "tool",
-			Code:    "TOOL_MISMATCH",
-			Message: fmt.Sprintf("expected tool %q", ToolName),
-		})
-	}
-	trimmedPol := bytes.TrimSpace(req.Policy)
-	if len(trimmedPol) == 0 || bytes.Equal(trimmedPol, []byte("null")) {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "policy",
-			Code:    "REQUIRED_FIELD",
-			Message: "policy object is required",
-		})
-		return resp
-	}
-	if len(trimmedPol) > MaxEnvPolicyBytes {
-		resp.Errors = append(resp.Errors, ValidationError{
-			Field:   "policy",
-			Code:    "PAYLOAD_TOO_LARGE",
-			Message: fmt.Sprintf("policy object exceeds %d byte cap", MaxEnvPolicyBytes),
-		})
-		return resp
-	}
-
-	policyErrs, warnings := ValidatePolicyBlock(req.Policy)
-	resp.Errors = append(resp.Errors, policyErrs...)
-	resp.Warnings = append(resp.Warnings, warnings...)
+	extraErrs, extraWarnings := validateAirlockSemantics(req.Policy)
+	resp.Errors = append(resp.Errors, extraErrs...)
+	resp.Warnings = append(resp.Warnings, extraWarnings...)
 	resp.Valid = len(resp.Errors) == 0
 	return resp
 }
 
-// ValidatePolicyBlock strictly validates an Airlock policy JSON object against PPMS v1.
+// ValidatePolicyBlock strictly validates a raw Airlock policy JSON object against PPMS v1.
 // All error messages are redacted and never echo raw policy values.
 func ValidatePolicyBlock(rawPolicy []byte) ([]ValidationError, []string) {
 	if len(rawPolicy) > MaxEnvPolicyBytes {
@@ -536,306 +402,78 @@ func ValidatePolicyBlock(rawPolicy []byte) ([]ValidationError, []string) {
 			Message: fmt.Sprintf("policy object exceeds %d byte cap", MaxEnvPolicyBytes),
 		}}, nil
 	}
+	errs, warnings := validator().ValidatePolicyBlock(rawPolicy)
+	redactUnknownFieldErrors(errs)
+	if len(errs) > 0 {
+		return errs, warnings
+	}
+	extraErrs, extraWarnings := validateAirlockSemantics(rawPolicy)
+	errs = append(errs, extraErrs...)
+	warnings = append(warnings, extraWarnings...)
+	return errs, warnings
+}
 
-	if err := rejectDuplicateJSONKeys(rawPolicy); err != nil {
-		return []ValidationError{{
-			Field:   "policy",
-			Code:    "MALFORMED_JSON",
-			Message: "duplicate or malformed JSON keys in policy object",
-		}}, nil
+func redactUnknownFieldErrors(errs []ValidationError) {
+	for i := range errs {
+		if errs[i].Code == "UNKNOWN_FIELD" {
+			errs[i].Field = "$"
+		}
+	}
+}
+
+func validateAirlockSemantics(rawPolicy []byte) ([]ValidationError, []string) {
+	var pol Policy
+	if err := json.Unmarshal(rawPolicy, &pol); err != nil {
+		return []ValidationError{{Field: "policy", Code: "MALFORMED_JSON", Message: "failed to decode validated policy object"}}, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(rawPolicy, &obj); err != nil {
+		return []ValidationError{{Field: "policy", Code: "MALFORMED_JSON", Message: "failed to decode validated policy object"}}, nil
 	}
 
 	var errs []ValidationError
 	var warnings []string
 
-	dec := json.NewDecoder(bytes.NewReader(rawPolicy))
-	dec.UseNumber()
-
-	var obj map[string]any
-	if err := dec.Decode(&obj); err != nil || obj == nil {
-		return []ValidationError{{
-			Field:   "policy",
-			Code:    "INVALID_TYPE",
-			Message: "policy must be a valid JSON object",
-		}}, nil
+	if pol.ProfileMode == "permissive" {
+		warnings = append(warnings, "profile_mode=permissive weakens sandbox write isolation; prefer strict")
 	}
-
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return []ValidationError{{
-			Field:   "policy",
-			Code:    "TRAILING_DATA",
-			Message: "unexpected trailing data in policy object",
-		}}, nil
+	if v, ok := obj["block_loopback_net"].(bool); ok && !v {
+		warnings = append(warnings, "block_loopback_net=false permits localhost sidecar access")
 	}
-
-	// Sort keys for deterministic error reporting.
-	keys := make([]string, 0, len(obj))
-	for k := range obj {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	for _, k := range keys {
-		if _, ok := allowedPolicyFields[k]; !ok {
-			errs = append(errs, ValidationError{
-				Field:   "$",
-				Code:    "UNKNOWN_FIELD",
-				Message: "unknown Airlock policy field rejected (additionalProperties=false)",
-			})
+	for i, s := range pol.BlockedSyscalls {
+		if !reSyscallName.MatchString(s) {
+			errs = append(errs, ValidationError{Field: fmt.Sprintf("blocked_syscalls[%d]", i), Code: "INVALID_VALUE", Message: "invalid syscall name (must match ^[a-z0-9_]{1,64}$)"})
 		}
 	}
-
-	// Required field: profile_mode
-	rawMode, hasMode := obj["profile_mode"]
-	if !hasMode {
-		errs = append(errs, ValidationError{
-			Field:   "profile_mode",
-			Code:    "REQUIRED_FIELD",
-			Message: "profile_mode is required (strict, read-only, or permissive)",
-		})
-	} else {
-		mode, ok := rawMode.(string)
-		if !ok {
-			errs = append(errs, ValidationError{
-				Field:   "profile_mode",
-				Code:    "INVALID_TYPE",
-				Message: "profile_mode must be a string",
-			})
-		} else if _, valid := validProfiles[mode]; !valid {
-			errs = append(errs, ValidationError{
-				Field:   "profile_mode",
-				Code:    "INVALID_ENUM",
-				Message: "profile_mode must be one of: strict, read-only, permissive",
-			})
-		} else if mode == "permissive" {
-			warnings = append(warnings, "profile_mode=permissive weakens sandbox write isolation; prefer strict")
+	for i, s := range pol.RestrictedPaths {
+		if strings.TrimSpace(s) == "" {
+			errs = append(errs, ValidationError{Field: fmt.Sprintf("restricted_paths[%d]", i), Code: "INVALID_VALUE", Message: "restricted path must not be empty"})
+		} else if hasInvisibleControlChar(s) {
+			errs = append(errs, ValidationError{Field: fmt.Sprintf("restricted_paths[%d]", i), Code: "INVALID_VALUE", Message: "restricted path must not contain zero-width or BOM characters"})
+		} else if containsParentTraversal(s) {
+			errs = append(errs, ValidationError{Field: fmt.Sprintf("restricted_paths[%d]", i), Code: "INVALID_VALUE", Message: "restricted path must not contain parent traversal ('..')"})
 		}
 	}
-
-	if v, ok := obj["blocked_syscalls"]; ok {
-		errs = append(errs, validateStringList("blocked_syscalls", v, func(s string) string {
-			if !reSyscallName.MatchString(s) {
-				return "invalid syscall name (must match ^[a-z0-9_]{1,64}$)"
-			}
-			return ""
-		})...)
-	}
-
-	if v, ok := obj["restricted_paths"]; ok {
-		errs = append(errs, validateStringList("restricted_paths", v, func(s string) string {
-			if strings.TrimSpace(s) == "" {
-				return "restricted path must not be empty"
-			}
-			if hasControlChars(s) {
-				return "restricted path must not contain NUL or control characters"
-			}
-			if containsParentTraversal(s) {
-				return "restricted path must not contain parent traversal ('..')"
-			}
-			return ""
-		})...)
-	}
-
-	if v, ok := obj["allowed_worktree_dirs"]; ok {
-		errs = append(errs, validateStringList("allowed_worktree_dirs", v, func(s string) string {
-			if strings.TrimSpace(s) == "" {
-				return "allowed worktree dir must not be empty"
-			}
-			if hasControlChars(s) {
-				return "allowed worktree dir must not contain NUL or control characters"
-			}
-			if containsParentTraversal(s) {
-				return "allowed worktree dir must not contain parent traversal ('..')"
-			}
-			return ""
-		})...)
-	}
-
-	if v, ok := obj["strip_env_vars"]; ok {
-		errs = append(errs, validateStringList("strip_env_vars", v, func(s string) string {
-			if !reEnvVarName.MatchString(s) {
-				return "invalid environment variable name"
-			}
-			return ""
-		})...)
-	}
-
-	for _, boolField := range []string{"block_loopback_net", "deny_network_egress", "strict_home"} {
-		if v, ok := obj[boolField]; ok {
-			b, isBool := v.(bool)
-			if !isBool {
-				errs = append(errs, ValidationError{
-					Field:   boolField,
-					Code:    "INVALID_TYPE",
-					Message: fmt.Sprintf("%s must be a boolean", boolField),
-				})
-			} else if boolField == "block_loopback_net" && !b {
-				warnings = append(warnings, "block_loopback_net=false permits localhost sidecar access")
-			}
+	for i, s := range pol.AllowedWorktreeDirs {
+		if strings.TrimSpace(s) == "" {
+			errs = append(errs, ValidationError{Field: fmt.Sprintf("allowed_worktree_dirs[%d]", i), Code: "INVALID_VALUE", Message: "allowed worktree dir must not be empty"})
+		} else if hasInvisibleControlChar(s) {
+			errs = append(errs, ValidationError{Field: fmt.Sprintf("allowed_worktree_dirs[%d]", i), Code: "INVALID_VALUE", Message: "allowed worktree dir must not contain zero-width or BOM characters"})
+		} else if containsParentTraversal(s) {
+			errs = append(errs, ValidationError{Field: fmt.Sprintf("allowed_worktree_dirs[%d]", i), Code: "INVALID_VALUE", Message: "allowed worktree dir must not contain parent traversal ('..')"})
 		}
 	}
-
-	if v, ok := obj["max_startup_ms"]; ok {
-		n, errMsg := parseStrictInt(v)
-		if errMsg != "" {
-			errs = append(errs, ValidationError{
-				Field:   "max_startup_ms",
-				Code:    "INVALID_TYPE",
-				Message: "max_startup_ms " + errMsg,
-			})
-		} else if n < 5 || n > 500 {
-			errs = append(errs, ValidationError{
-				Field:   "max_startup_ms",
-				Code:    "OUT_OF_RANGE",
-				Message: "max_startup_ms must be between 5 and 500",
-			})
+	for i, s := range pol.StripEnvVars {
+		if !reEnvVarName.MatchString(s) {
+			errs = append(errs, ValidationError{Field: fmt.Sprintf("strip_env_vars[%d]", i), Code: "INVALID_VALUE", Message: "invalid environment variable name"})
 		}
 	}
-
 	return errs, warnings
 }
 
-func validateExactEnvelopeKeys(raw []byte) error {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil {
-		return err
-	}
-	for k := range top {
-		if k != "protocol_version" && k != "tool" && k != "policy" {
-			return fmt.Errorf("non-canonical envelope key")
-		}
-	}
-	return nil
-}
-
-func rejectDuplicateJSONKeys(raw []byte) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	return checkDuplicateTokens(dec, 0)
-}
-
-func checkDuplicateTokens(dec *json.Decoder, depth int) error {
-	if depth > 64 {
-		return fmt.Errorf("json nesting depth exceeded")
-	}
-	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok {
-		return nil
-	}
-	switch delim {
-	case '{':
-		seen := make(map[string]struct{})
-		for dec.More() {
-			kTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			k, ok := kTok.(string)
-			if !ok {
-				return fmt.Errorf("expected object key")
-			}
-			if _, dup := seen[k]; dup {
-				return fmt.Errorf("duplicate key")
-			}
-			seen[k] = struct{}{}
-			if err := checkDuplicateTokens(dec, depth+1); err != nil {
-				return err
-			}
-		}
-		endTok, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		if d, ok := endTok.(json.Delim); !ok || d != '}' {
-			return fmt.Errorf("expected closing brace")
-		}
-	case '[':
-		for dec.More() {
-			if err := checkDuplicateTokens(dec, depth+1); err != nil {
-				return err
-			}
-		}
-		endTok, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		if d, ok := endTok.(json.Delim); !ok || d != ']' {
-			return fmt.Errorf("expected closing bracket")
-		}
-	}
-	return nil
-}
-
-func validateStringList(field string, v any, check func(string) string) []ValidationError {
-	arr, ok := v.([]any)
-	if !ok {
-		return []ValidationError{{
-			Field:   field,
-			Code:    "INVALID_TYPE",
-			Message: fmt.Sprintf("%s must be an array of strings", field),
-		}}
-	}
-	if len(arr) > MaxArrayItems {
-		return []ValidationError{{
-			Field:   field,
-			Code:    "LIMIT_EXCEEDED",
-			Message: fmt.Sprintf("%s exceeds maximum length of %d items", field, MaxArrayItems),
-		}}
-	}
-	var errs []ValidationError
-	for i, elem := range arr {
-		s, ok := elem.(string)
-		if !ok {
-			errs = append(errs, ValidationError{
-				Field:   fmt.Sprintf("%s[%d]", field, i),
-				Code:    "INVALID_TYPE",
-				Message: fmt.Sprintf("%s[%d] must be a string", field, i),
-			})
-			continue
-		}
-		if len(s) > MaxItemLength {
-			errs = append(errs, ValidationError{
-				Field:   fmt.Sprintf("%s[%d]", field, i),
-				Code:    "LIMIT_EXCEEDED",
-				Message: fmt.Sprintf("%s[%d] exceeds maximum length of %d characters", field, i, MaxItemLength),
-			})
-			continue
-		}
-		if msg := check(s); msg != "" {
-			errs = append(errs, ValidationError{
-				Field:   fmt.Sprintf("%s[%d]", field, i),
-				Code:    "INVALID_VALUE",
-				Message: msg,
-			})
-		}
-	}
-	return errs
-}
-
-func parseStrictInt(v any) (int64, string) {
-	num, ok := v.(json.Number)
-	if !ok {
-		return 0, "must be an integer"
-	}
-	raw := num.String()
-	if strings.ContainsAny(raw, ".eE") {
-		return 0, "must be an integer (fractional or scientific notation not allowed)"
-	}
-	n, err := num.Int64()
-	if err != nil || n == math.MinInt64 {
-		return 0, "must be a valid 64-bit integer"
-	}
-	return n, ""
-}
-
-func hasControlChars(s string) bool {
+func hasInvisibleControlChar(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x200b || r == 0xfeff || (r >= 0x202a && r <= 0x202e) || (r >= 0x2066 && r <= 0x2069) {
+		if r == 0x200b || r == 0xfeff {
 			return true
 		}
 	}

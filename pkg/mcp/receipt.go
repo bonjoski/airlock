@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -19,6 +18,7 @@ import (
 
 	"github.com/bonjoski/airlock/pkg/secrets"
 	"github.com/bonjoski/airlock/pkg/version"
+	"github.com/bonjoski/kit/proc"
 )
 
 // BLPR-v1 / in-toto Statement v1 / DSSE constants (RFC-2026-11-22-49).
@@ -261,7 +261,7 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 		claims[k] = v
 	}
 
-	headSHA := resolveWorktreeHeadSHA(params.WorkspaceRoot)
+	headSHA := resolveWorktreeHeadSHA(ctx, params.WorkspaceRoot)
 	ver := strings.TrimSpace(version.Version)
 	if ver == "" {
 		ver = "0.13.10"
@@ -382,11 +382,17 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 	return receiptID, filepath.Join(params.ReceiptDir, finalName), nil
 }
 
-func resolveWorktreeHeadSHA(workspaceRoot string) string {
+func resolveWorktreeHeadSHA(parentCtx context.Context, workspaceRoot string) string {
 	if workspaceRoot != "" {
-		cmd := exec.Command("git", "-C", workspaceRoot, "rev-parse", "HEAD")
-		if out, err := cmd.Output(); err == nil {
-			sha := strings.TrimSpace(string(out))
+		ctx, cancel := context.WithTimeout(parentCtx, 3*time.Second)
+		defer cancel()
+		res, err := proc.Run(ctx, "git", []string{"-C", workspaceRoot, "rev-parse", "HEAD"}, proc.Options{
+			MaxStdoutBytes: 4096,
+			MaxStderrBytes: 4096,
+			WaitDelay:      1 * time.Second,
+		})
+		if err == nil {
+			sha := strings.TrimSpace(string(res.Stdout))
 			if validGitSHARe.MatchString(sha) {
 				return sha
 			}
