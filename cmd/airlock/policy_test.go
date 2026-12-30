@@ -236,10 +236,11 @@ func TestCLI_StartupPolicyFailClosedRedactedAndEnforcement(t *testing.T) {
 			t.Fatalf("mcp seatbelt leaked localhost rule under Airgap+AntiLoopback")
 		}
 		expectedReal := realDir
-		if resolved, err := filepath.EvalSymlinks(realDir); err == nil {
+		if resolved, evalErr := filepath.EvalSymlinks(realDir); evalErr == nil {
 			expectedReal = resolved
 		}
-		if !strings.Contains(prof, expectedReal) {
+		escapedReal := strings.ReplaceAll(expectedReal, `\`, `\\`)
+		if !strings.Contains(prof, expectedReal) && !strings.Contains(prof, escapedReal) {
 			t.Fatalf("expected seatbelt ExtraDenyWrite to resolve symlink %q -> %q", linkDir, expectedReal)
 		}
 
