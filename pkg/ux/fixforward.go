@@ -13,7 +13,7 @@ import (
 // Every user-facing non-zero failure MUST supply Summary, RemediationCmd, and WhyOneLiner.
 type FixForwardError struct {
 	Tool           string   `json:"tool"`
-	Code           string   `json:"code"`            // Stable machine code, e.g. "AIRLOCK_SANDBOX_DENIED"
+	Code           string   `json:"code"` // Stable machine code, e.g. "AIRLOCK_SANDBOX_DENIED"
 	EnvVar         string   `json:"env_var,omitempty"`
 	Field          string   `json:"field,omitempty"`
 	Summary        string   `json:"summary"`         // Calm 1-line explanation of what paused

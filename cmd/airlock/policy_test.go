@@ -235,8 +235,12 @@ func TestCLI_StartupPolicyFailClosedRedactedAndEnforcement(t *testing.T) {
 		if strings.Contains(prof, `(allow network-outbound (to ip "localhost:*"))`) {
 			t.Fatalf("mcp seatbelt leaked localhost rule under Airgap+AntiLoopback")
 		}
-		if !strings.Contains(prof, realDir) {
-			t.Fatalf("expected seatbelt ExtraDenyWrite to resolve symlink %q -> %q", linkDir, realDir)
+		expectedReal := realDir
+		if resolved, err := filepath.EvalSymlinks(realDir); err == nil {
+			expectedReal = resolved
+		}
+		if !strings.Contains(prof, expectedReal) {
+			t.Fatalf("expected seatbelt ExtraDenyWrite to resolve symlink %q -> %q", linkDir, expectedReal)
 		}
 
 		// Single-dash long flag smuggling, shorthand echo --help bypass, and leased secret stripping.
