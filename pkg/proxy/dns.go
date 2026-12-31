@@ -8,7 +8,10 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 
 	"github.com/bonjoski/airlock/pkg/audit"
 	"github.com/bonjoski/airlock/pkg/config"
@@ -38,6 +41,9 @@ type DNSServer struct {
 	promptHandler       PromptHandler
 	configPath          string
 	canaryMatcher       CanaryMatcher
+	querySem            *semaphore.Weighted
+	readTimeout         time.Duration
+	rejectedQueries     atomic.Int64
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	wg                  sync.WaitGroup
@@ -62,6 +68,8 @@ type DNSOptions struct {
 	PromptHandler           PromptHandler
 	ConfigPath              string
 	CanaryMatcher           CanaryMatcher
+	MaxConcurrency          int
+	ReadTimeout             time.Duration
 }
 
 // NewDNSServerWithOptions creates a DNS forwarder with advanced options.
@@ -95,6 +103,15 @@ func NewDNSServerWithOptions(opts DNSOptions) (*DNSServer, error) {
 		}
 	}
 
+	maxConcurrency := opts.MaxConcurrency
+	if maxConcurrency <= 0 {
+		maxConcurrency = DefaultMaxDNSConcurrency
+	}
+	readTimeout := opts.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = time.Second
+	}
+
 	s := &DNSServer{
 		conn:                conn,
 		port:                localAddr.Port,
@@ -105,6 +122,8 @@ func NewDNSServerWithOptions(opts DNSOptions) (*DNSServer, error) {
 		promptHandler:       opts.PromptHandler,
 		configPath:          opts.ConfigPath,
 		canaryMatcher:       opts.CanaryMatcher,
+		querySem:            semaphore.NewWeighted(int64(maxConcurrency)),
+		readTimeout:         readTimeout,
 		ctx:                 ctx,
 		cancel:              cancel,
 	}
@@ -118,6 +137,11 @@ func NewDNSServerWithOptions(opts DNSOptions) (*DNSServer, error) {
 // Port returns the ephemeral UDP port assigned to this DNS server.
 func (s *DNSServer) Port() int {
 	return s.port
+}
+
+// RejectedQueries returns the total number of UDP DNS queries shed at the concurrency cap.
+func (s *DNSServer) RejectedQueries() int64 {
+	return s.rejectedQueries.Load()
 }
 
 // AddAllowedDomain dynamically authorizes a domain at runtime.
@@ -153,6 +177,7 @@ func (s *DNSServer) serve() {
 
 	buf := make([]byte, 1024)
 	for {
+		_ = s.conn.SetReadDeadline(time.Now().Add(s.readTimeout))
 		n, remoteAddr, err := s.conn.ReadFrom(buf)
 		if err != nil {
 			select {
@@ -160,7 +185,6 @@ func (s *DNSServer) serve() {
 				return
 			default:
 				if ne, ok := err.(net.Error); ok && ne.Timeout() {
-					time.Sleep(5 * time.Millisecond)
 					continue
 				}
 				return
@@ -171,12 +195,21 @@ func (s *DNSServer) serve() {
 			continue // Malformed or truncated packet
 		}
 
+		if !s.querySem.TryAcquire(1) {
+			s.rejectedQueries.Add(1)
+			id := binary.BigEndian.Uint16(buf[0:2])
+			// 12-byte SERVFAIL response is <= query size (zero amplification).
+			s.sendError(id, 2, remoteAddr)
+			continue
+		}
+
 		query := make([]byte, n)
 		copy(query, buf[:n])
 
 		s.wg.Add(1)
 		go func(q []byte, rAddr net.Addr) {
 			defer s.wg.Done()
+			defer s.querySem.Release(1)
 			s.handleQuery(q, rAddr)
 		}(query, remoteAddr)
 	}

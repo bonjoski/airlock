@@ -184,11 +184,12 @@ func (c *clientHelloPeekConn) SetWriteDeadline(t time.Time) error { return nil }
 // peekTLSClientHelloSNI inspects the initial TLS ClientHello from reader without
 // consuming bytes permanently (returning the exact bytes read so they can be replayed
 // to the upstream server after SNI validation succeeds) (AIR-04).
-func peekTLSClientHelloSNI(client net.Conn, reader *bufio.Reader) (string, []byte, error) {
-	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
-	defer func() {
-		_ = client.SetReadDeadline(time.Time{})
-	}()
+// Callers own setting the subsequent read deadline on client; it is never cleared to zero.
+func peekTLSClientHelloSNI(client net.Conn, reader *bufio.Reader, readTimeout time.Duration) (string, []byte, error) {
+	if readTimeout <= 0 {
+		readTimeout = 10 * time.Second
+	}
+	_ = client.SetReadDeadline(time.Now().Add(readTimeout))
 
 	peekConn := &clientHelloPeekConn{
 		reader:   reader,
