@@ -343,69 +343,15 @@ func autoFixStoragePermissions(opts Options) FixAction {
 	var failures []string
 
 	for _, dir := range targetDirs {
-		cleanDir := filepath.Clean(dir)
-
-		fi, err := os.Lstat(cleanDir)
-		if err != nil {
-			if os.IsNotExist(err) {
-				// Directory does not exist: create with 0700
-				if err := os.MkdirAll(cleanDir, 0700); err != nil {
-					failures = append(failures, fmt.Sprintf("Failed to create %s: %v", cleanDir, err))
-					continue
-				}
-				if runtime.GOOS != "windows" {
-					if chmodErr := os.Chmod(cleanDir, 0700); chmodErr != nil {
-						failures = append(failures, fmt.Sprintf("Failed to chmod %s: %v", cleanDir, chmodErr))
-						continue
-					}
-				}
-				repaired = append(repaired, fmt.Sprintf("Created %s (0700)", cleanDir))
-				continue
-			}
-			failures = append(failures, fmt.Sprintf("Failed to stat %s: %v", cleanDir, err))
-			continue
+		rep, skip, fail := ensurePrivateDir(filepath.Clean(dir))
+		if rep != "" {
+			repaired = append(repaired, rep)
 		}
-
-		// Symlink safety: if directory is a symlink, do NOT follow or chmod target!
-		if fi.Mode()&os.ModeSymlink != 0 {
-			// Insecure symlink detected in place of scratch/cache directory
-			if err := os.Remove(cleanDir); err != nil {
-				failures = append(failures, fmt.Sprintf("Failed to remove insecure symlink %s: %v", cleanDir, err))
-				continue
-			}
-			if err := os.Mkdir(cleanDir, 0700); err != nil {
-				failures = append(failures, fmt.Sprintf("Failed to recreate private directory %s: %v", cleanDir, err))
-				continue
-			}
-			if runtime.GOOS != "windows" {
-				if chmodErr := os.Chmod(cleanDir, 0700); chmodErr != nil {
-					failures = append(failures, fmt.Sprintf("Failed to chmod recreated directory %s: %v", cleanDir, chmodErr))
-					continue
-				}
-			}
-			repaired = append(repaired, fmt.Sprintf("Replaced insecure symlink at %s with private directory (0700)", cleanDir))
-			continue
+		if skip != "" {
+			skipped = append(skipped, skip)
 		}
-
-		if !fi.IsDir() {
-			failures = append(failures, fmt.Sprintf("%s exists but is not a directory", cleanDir))
-			continue
-		}
-
-		// Directory exists: check permissions
-		if runtime.GOOS != "windows" {
-			currentPerm := fi.Mode().Perm()
-			if currentPerm != 0700 {
-				if err := os.Chmod(cleanDir, 0700); err != nil {
-					failures = append(failures, fmt.Sprintf("Failed to set 0700 on %s: %v", cleanDir, err))
-					continue
-				}
-				repaired = append(repaired, fmt.Sprintf("Updated permissions on %s to 0700 (was %04o)", cleanDir, currentPerm))
-			} else {
-				skipped = append(skipped, fmt.Sprintf("%s already exists with 0700 permissions", cleanDir))
-			}
-		} else {
-			skipped = append(skipped, fmt.Sprintf("%s already exists", cleanDir))
+		if fail != "" {
+			failures = append(failures, fail)
 		}
 	}
 
@@ -414,16 +360,61 @@ func autoFixStoragePermissions(opts Options) FixAction {
 		action.Details = strings.Join(failures, "; ")
 		return action
 	}
-
 	if len(repaired) > 0 {
 		action.Status = FixRepaired
 		action.Details = strings.Join(repaired, "; ")
 		return action
 	}
-
 	action.Status = FixSkipped
 	action.Details = strings.Join(skipped, "; ")
 	return action
+}
+
+func ensurePrivateDir(cleanDir string) (repaired, skipped, failure string) {
+	fi, err := os.Lstat(cleanDir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return "", "", fmt.Sprintf("Failed to stat %s: %v", cleanDir, err)
+		}
+		if err := os.MkdirAll(cleanDir, 0700); err != nil {
+			return "", "", fmt.Sprintf("Failed to create %s: %v", cleanDir, err)
+		}
+		if runtime.GOOS != "windows" {
+			if chmodErr := os.Chmod(cleanDir, 0700); chmodErr != nil { //nolint:gosec // enforces 0700 private directory permissions
+				return "", "", fmt.Sprintf("Failed to chmod %s: %v", cleanDir, chmodErr)
+			}
+		}
+		return fmt.Sprintf("Created %s (0700)", cleanDir), "", ""
+	}
+
+	if fi.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(cleanDir); err != nil {
+			return "", "", fmt.Sprintf("Failed to remove insecure symlink %s: %v", cleanDir, err)
+		}
+		if err := os.Mkdir(cleanDir, 0700); err != nil {
+			return "", "", fmt.Sprintf("Failed to recreate private directory %s: %v", cleanDir, err)
+		}
+		if runtime.GOOS != "windows" {
+			if chmodErr := os.Chmod(cleanDir, 0700); chmodErr != nil { //nolint:gosec // enforces 0700 private directory permissions
+				return "", "", fmt.Sprintf("Failed to chmod recreated directory %s: %v", cleanDir, chmodErr)
+			}
+		}
+		return fmt.Sprintf("Replaced insecure symlink at %s with private directory (0700)", cleanDir), "", ""
+	}
+
+	if !fi.IsDir() {
+		return "", "", fmt.Sprintf("%s exists but is not a directory", cleanDir)
+	}
+	if runtime.GOOS != "windows" {
+		if currentPerm := fi.Mode().Perm(); currentPerm != 0700 {
+			if err := os.Chmod(cleanDir, 0700); err != nil { //nolint:gosec // enforces 0700 private directory permissions
+				return "", "", fmt.Sprintf("Failed to set 0700 on %s: %v", cleanDir, err)
+			}
+			return fmt.Sprintf("Updated permissions on %s to 0700 (was %04o)", cleanDir, currentPerm), "", ""
+		}
+		return "", fmt.Sprintf("%s already exists with 0700 permissions", cleanDir), ""
+	}
+	return "", fmt.Sprintf("%s already exists", cleanDir), ""
 }
 
 // FormatTerminal generates an ANSI styled summary table of auto-remediation actions.

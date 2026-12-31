@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -291,8 +291,8 @@ func TestCLI_StartupPolicyFailClosedRedactedAndEnforcement(t *testing.T) {
 				t.Fatalf("expected ExitPolicyBlocked (%d), got %d (stderr=%q)", ux.ExitPolicyBlocked, code, wrapErr.String())
 			}
 			var ff ux.FixForwardError
-			if err := json.Unmarshal(wrapErr.Bytes(), &ff); err != nil {
-				t.Fatalf("expected valid FixForwardError JSON on stderr, got err=%v body=%q", err, wrapErr.String())
+			if uErr := json.Unmarshal(wrapErr.Bytes(), &ff); uErr != nil {
+				t.Fatalf("expected valid FixForwardError JSON on stderr, got err=%v body=%q", uErr, wrapErr.String())
 			}
 			if ff.Code != "AIRLOCK_POLICY_BLOCK" || ff.EnvVar != "BONJOSKI_POLICY_AIRLOCK" || ff.Field != "block_loopback_net" {
 				t.Fatalf("unexpected FixForwardError fields: %+v", ff)

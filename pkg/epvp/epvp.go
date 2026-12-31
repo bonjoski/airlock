@@ -146,13 +146,11 @@ func (p Policy) CheckRun(req RunCheckRequest) error {
 			}
 		}
 	}
-	if p.DenyNetworkEgress {
-		if req.AllowDirectNet || req.HasAllowEgress || req.HasEgressPreset || req.HasKeylessProxy {
-			return &PolicyError{
-				Field:   "deny_network_egress",
-				Code:    "POLICY_BLOCK",
-				Message: "deny_network_egress=true forbids --net, --allow-egress, --allow-domain, --egress-preset, and --keyless-proxy",
-			}
+	if p.DenyNetworkEgress && (req.AllowDirectNet || req.HasAllowEgress || req.HasEgressPreset || req.HasKeylessProxy) {
+		return &PolicyError{
+			Field:   "deny_network_egress",
+			Code:    "POLICY_BLOCK",
+			Message: "deny_network_egress=true forbids --net, --allow-egress, --allow-domain, --egress-preset, and --keyless-proxy",
 		}
 	}
 	if p.BlockLoopbackNet && req.HasLoopbackAllows {
@@ -162,91 +160,73 @@ func (p Policy) CheckRun(req RunCheckRequest) error {
 			Message: "block_loopback_net=true forbids loopback proxies, ports, or unix sockets",
 		}
 	}
-	if len(p.StripEnvVars) > 0 && (len(req.KeepEnv) > 0 || len(req.LeasedSecrets) > 0) {
-		stripped := make(map[string]struct{}, len(p.StripEnvVars))
-		for _, k := range p.StripEnvVars {
-			stripped[strings.ToUpper(strings.TrimSpace(k))] = struct{}{}
-		}
-		for _, k := range req.KeepEnv {
-			if _, blocked := stripped[strings.ToUpper(strings.TrimSpace(k))]; blocked {
-				return &PolicyError{
-					Field:   "strip_env_vars",
-					Code:    "POLICY_BLOCK",
-					Message: "cannot preserve an environment variable listed in policy strip_env_vars",
-				}
-			}
-		}
-		for _, k := range req.LeasedSecrets {
-			if _, blocked := stripped[strings.ToUpper(strings.TrimSpace(k))]; blocked {
-				return &PolicyError{
-					Field:   "strip_env_vars",
-					Code:    "POLICY_BLOCK",
-					Message: "cannot lease an environment variable listed in policy strip_env_vars",
-				}
-			}
+	if err := p.checkStripEnvVars(req.KeepEnv, req.LeasedSecrets); err != nil {
+		return err
+	}
+	return p.checkAllowedWorktreeDirs(req.WorkspaceRoot, req.ExplicitWorkspace)
+}
+
+func (p Policy) checkStripEnvVars(keepEnv, leasedSecrets []string) error {
+	if len(p.StripEnvVars) == 0 || (len(keepEnv) == 0 && len(leasedSecrets) == 0) {
+		return nil
+	}
+	stripped := make(map[string]struct{}, len(p.StripEnvVars))
+	for _, k := range p.StripEnvVars {
+		stripped[strings.ToUpper(strings.TrimSpace(k))] = struct{}{}
+	}
+	for _, k := range keepEnv {
+		if _, blocked := stripped[strings.ToUpper(strings.TrimSpace(k))]; blocked {
+			return &PolicyError{Field: "strip_env_vars", Code: "POLICY_BLOCK", Message: "cannot preserve an environment variable listed in policy strip_env_vars"}
 		}
 	}
-	if p.AllowedWorktreeDirs != nil {
-		if len(p.AllowedWorktreeDirs) == 0 {
-			return &PolicyError{
-				Field:   "allowed_worktree_dirs",
-				Code:    "POLICY_BLOCK",
-				Message: "allowed_worktree_dirs is empty; no workspaces are permitted",
-			}
-		}
-		rawWS := strings.TrimSpace(req.WorkspaceRoot)
-		if rawWS == "" {
-			return &PolicyError{
-				Field:   "allowed_worktree_dirs",
-				Code:    "POLICY_BLOCK",
-				Message: "workspace directory could not be resolved against policy allowed_worktree_dirs",
-			}
-		}
-		wsAbs, err := filepath.Abs(rawWS)
-		if err != nil {
-			return &PolicyError{
-				Field:   "allowed_worktree_dirs",
-				Code:    "POLICY_BLOCK",
-				Message: "workspace directory could not be resolved against policy allowed_worktree_dirs",
-			}
-		}
-		wsAbs = resolveBestEffortPath(wsAbs)
-		cwdAbs := ""
-		if cwd, cErr := os.Getwd(); cErr == nil && cwd != "" {
-			if absCWD, aErr := filepath.Abs(cwd); aErr == nil {
-				cwdAbs = resolveBestEffortPath(absCWD)
-			}
-		}
-		allowed := false
-		for _, dir := range p.AllowedWorktreeDirs {
-			trimmed := strings.TrimSpace(dir)
-			if trimmed == "" {
-				continue
-			}
-			if trimmed == "." {
-				if cwdAbs != "" && (isSameOrSubdir(cwdAbs, wsAbs) || (!req.ExplicitWorkspace && wsAbs != "/" && isSameOrSubdir(wsAbs, cwdAbs))) {
-					allowed = true
-					break
-				}
-				continue
-			}
-			expanded := expandUserHome(trimmed)
-			if absDir, aErr := filepath.Abs(expanded); aErr == nil {
-				if isSameOrSubdir(resolveBestEffortPath(absDir), wsAbs) {
-					allowed = true
-					break
-				}
-			}
-		}
-		if !allowed {
-			return &PolicyError{
-				Field:   "allowed_worktree_dirs",
-				Code:    "POLICY_BLOCK",
-				Message: "workspace directory is outside policy allowed_worktree_dirs",
-			}
+	for _, k := range leasedSecrets {
+		if _, blocked := stripped[strings.ToUpper(strings.TrimSpace(k))]; blocked {
+			return &PolicyError{Field: "strip_env_vars", Code: "POLICY_BLOCK", Message: "cannot lease an environment variable listed in policy strip_env_vars"}
 		}
 	}
 	return nil
+}
+
+func (p Policy) checkAllowedWorktreeDirs(workspaceRoot string, explicitWorkspace bool) error {
+	if p.AllowedWorktreeDirs == nil {
+		return nil
+	}
+	if len(p.AllowedWorktreeDirs) == 0 {
+		return &PolicyError{Field: "allowed_worktree_dirs", Code: "POLICY_BLOCK", Message: "allowed_worktree_dirs is empty; no workspaces are permitted"}
+	}
+	rawWS := strings.TrimSpace(workspaceRoot)
+	if rawWS == "" {
+		return &PolicyError{Field: "allowed_worktree_dirs", Code: "POLICY_BLOCK", Message: "workspace directory could not be resolved against policy allowed_worktree_dirs"}
+	}
+	wsAbs, err := filepath.Abs(rawWS)
+	if err != nil {
+		return &PolicyError{Field: "allowed_worktree_dirs", Code: "POLICY_BLOCK", Message: "workspace directory could not be resolved against policy allowed_worktree_dirs"}
+	}
+	wsAbs = resolveBestEffortPath(wsAbs)
+	cwdAbs := ""
+	if cwd, cErr := os.Getwd(); cErr == nil && cwd != "" {
+		if absCWD, aErr := filepath.Abs(cwd); aErr == nil {
+			cwdAbs = resolveBestEffortPath(absCWD)
+		}
+	}
+	for _, dir := range p.AllowedWorktreeDirs {
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == "." {
+			if cwdAbs != "" && (isSameOrSubdir(cwdAbs, wsAbs) || (!explicitWorkspace && wsAbs != "/" && isSameOrSubdir(wsAbs, cwdAbs))) {
+				return nil
+			}
+			continue
+		}
+		if absDir, aErr := filepath.Abs(expandUserHome(trimmed)); aErr == nil {
+			if isSameOrSubdir(resolveBestEffortPath(absDir), wsAbs) {
+				return nil
+			}
+		}
+	}
+	return &PolicyError{Field: "allowed_worktree_dirs", Code: "POLICY_BLOCK", Message: "workspace directory is outside policy allowed_worktree_dirs"}
 }
 
 func resolveBestEffortPath(target string) string {

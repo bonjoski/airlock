@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -90,17 +90,17 @@ func TestAdversarial_GC_PreservesActiveLockedAndRefusesHomeSymlink(t *testing.T)
 
 	// 2. Symlink airlock-home-escape -> fakeHome -> MUST be refused fail-closed
 	evilLink := filepath.Join(baseDir, "airlock-home-escape")
-	if err := os.Symlink(fakeHome, evilLink); err != nil {
-		t.Fatalf("symlink creation failed: %v", err)
+	if sErr := os.Symlink(fakeHome, evilLink); sErr != nil {
+		t.Fatalf("symlink creation failed: %v", sErr)
 	}
 
 	// 3. Fresh unlocked scratch dir within 5s grace window -> MUST be preserved
 	freshDir := filepath.Join(baseDir, "airlock-fresh-grace")
-	if err := os.Mkdir(freshDir, 0700); err != nil {
-		t.Fatalf("mkdir freshDir: %v", err)
+	if mErr := os.Mkdir(freshDir, 0700); mErr != nil {
+		t.Fatalf("mkdir freshDir: %v", mErr)
 	}
-	if err := os.WriteFile(filepath.Join(freshDir, scratch.LockFileName), []byte{}, 0600); err != nil {
-		t.Fatalf("write fresh lock: %v", err)
+	if wErr := os.WriteFile(filepath.Join(freshDir, scratch.LockFileName), []byte{}, 0600); wErr != nil {
+		t.Fatalf("write fresh lock: %v", wErr)
 	}
 
 	// 4. Abandoned unlocked scratch dir aged > 5s -> MUST be reclaimed
@@ -186,7 +186,7 @@ func TestAdversarial_DryRun_SecretCanaryNonDisclosureAndZeroLeaseRedemption(t *t
 		if err != nil {
 			t.Fatalf("listen mock locksmith socket: %v", err)
 		}
-		defer ln.Close()
+		defer func() { _ = ln.Close() }()
 		go func() {
 			for {
 				conn, accErr := ln.Accept()

@@ -267,6 +267,19 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 		ver = "0.13.10"
 	}
 
+	envBytes, err := buildSignedReceiptEnvelope(ctx, params, normSessionID, receiptID, subjectName, digest512[:], digest256[:], claims, headSHA, ver)
+	if err != nil {
+		return "", "", err
+	}
+
+	finalPath, err := writeAtomicReceiptFile(params.ReceiptDir, receiptID, envBytes)
+	if err != nil {
+		return "", "", err
+	}
+	return receiptID, finalPath, nil
+}
+
+func buildSignedReceiptEnvelope(ctx context.Context, params ReceiptParams, normSessionID, receiptID, subjectName string, digest512, digest256 []byte, claims map[string]any, headSHA, ver string) ([]byte, error) {
 	buildStatement := func(proven bool, sigMode string) ([]byte, error) {
 		claims["signature_mode"] = sigMode
 		claimsRaw, err := json.Marshal(claims)
@@ -279,8 +292,8 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 				{
 					Name: subjectName,
 					Digest: map[string]string{
-						"sha512": hex.EncodeToString(digest512[:]),
-						"sha256": hex.EncodeToString(digest256[:]),
+						"sha512": hex.EncodeToString(digest512),
+						"sha256": hex.EncodeToString(digest256),
 					},
 				},
 			},
@@ -310,7 +323,7 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 
 	payloadBytes, err := buildStatement(true, "mldsa87_locksmith")
 	if err != nil {
-		return "", "", fmt.Errorf("marshal BLPR-v1 statement: %w", err)
+		return nil, fmt.Errorf("marshal BLPR-v1 statement: %w", err)
 	}
 
 	lsClient := secrets.NewLocksmithClient(params.LocksmithSocket)
@@ -319,21 +332,15 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 
 	var signatures []DSSESignature
 	if signErr == nil {
-		signatures = []DSSESignature{
-			{
-				KeyID: keyID,
-				Sig:   base64.StdEncoding.EncodeToString(sigBytes),
-			},
-		}
+		signatures = []DSSESignature{{KeyID: keyID, Sig: base64.StdEncoding.EncodeToString(sigBytes)}}
 	} else if errors.Is(signErr, secrets.ErrDaemonUnreachable) && os.Getenv("AIRLOCK_REQUIRE_SIGNED_RECEIPTS") != "1" {
-		// Graceful unsigned local mode when no Locksmith daemon is running (e.g. unit tests)
 		payloadBytes, err = buildStatement(false, "unsigned_local")
 		if err != nil {
-			return "", "", fmt.Errorf("marshal unsigned BLPR-v1 statement: %w", err)
+			return nil, fmt.Errorf("marshal unsigned BLPR-v1 statement: %w", err)
 		}
 		signatures = []DSSESignature{}
 	} else {
-		return "", "", fmt.Errorf("BLPR-v1 receipt signing failed: %w", signErr)
+		return nil, fmt.Errorf("BLPR-v1 receipt signing failed: %w", signErr)
 	}
 
 	env := DSSEEnvelope{
@@ -343,13 +350,15 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 	}
 	envBytes, err := json.MarshalIndent(env, "", "  ")
 	if err != nil {
-		return "", "", fmt.Errorf("marshal BLPR-v1 envelope: %w", err)
+		return nil, fmt.Errorf("marshal BLPR-v1 envelope: %w", err)
 	}
-	envBytes = append(envBytes, '\n')
+	return append(envBytes, '\n'), nil
+}
 
-	root, err := os.OpenRoot(params.ReceiptDir)
+func writeAtomicReceiptFile(receiptDir, receiptID string, envBytes []byte) (string, error) {
+	root, err := os.OpenRoot(receiptDir)
 	if err != nil {
-		return "", "", fmt.Errorf("open receipt root %q: %w", params.ReceiptDir, err)
+		return "", fmt.Errorf("open receipt root %q: %w", receiptDir, err)
 	}
 	defer root.Close()
 
@@ -358,28 +367,27 @@ func EmitReceipt(ctx context.Context, params ReceiptParams) (string, string, err
 
 	f, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return "", "", fmt.Errorf("create temp receipt file: %w", err)
+		return "", fmt.Errorf("create temp receipt file: %w", err)
 	}
 	if _, err := f.Write(envBytes); err != nil {
 		_ = f.Close()
 		_ = root.Remove(tmpName)
-		return "", "", fmt.Errorf("write temp receipt file: %w", err)
+		return "", fmt.Errorf("write temp receipt file: %w", err)
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = root.Remove(tmpName)
-		return "", "", fmt.Errorf("sync temp receipt file: %w", err)
+		return "", fmt.Errorf("sync temp receipt file: %w", err)
 	}
 	if err := f.Close(); err != nil {
 		_ = root.Remove(tmpName)
-		return "", "", fmt.Errorf("close temp receipt file: %w", err)
+		return "", fmt.Errorf("close temp receipt file: %w", err)
 	}
 	if err := root.Rename(tmpName, finalName); err != nil {
 		_ = root.Remove(tmpName)
-		return "", "", fmt.Errorf("atomic rename receipt file: %w", err)
+		return "", fmt.Errorf("atomic rename receipt file: %w", err)
 	}
-
-	return receiptID, filepath.Join(params.ReceiptDir, finalName), nil
+	return filepath.Join(receiptDir, finalName), nil
 }
 
 func resolveWorktreeHeadSHA(parentCtx context.Context, workspaceRoot string) string {

@@ -208,7 +208,6 @@ func AttenuateWorkspaceConfig(base *Config, untrusted *Config, workspaceRoot str
 
 	issues = append(issues, SanitizeAndEnforceGuardrails(untrusted)...)
 
-	// 1. Mode: only allow tightening to ModeStrict, never weakening to permissive/audit
 	if untrusted.Mode != "" && untrusted.Mode != ModeStrict && out.Mode == ModeStrict {
 		issues = append(issues, ValidationIssue{
 			Field:    "mode",
@@ -219,7 +218,20 @@ func AttenuateWorkspaceConfig(base *Config, untrusted *Config, workspaceRoot str
 		out.Mode = ModeStrict
 	}
 
-	// 2. Network booleans: monotonic tightening only
+	issues = append(issues, attenuateNetwork(out, untrusted)...)
+	issues = append(issues, attenuateEnv(out, untrusted)...)
+	issues = append(issues, attenuateFilesystem(out, untrusted, workspaceRoot)...)
+	issues = append(issues, attenuateVetting(out, untrusted)...)
+
+	if !untrusted.Interactive.PromptOnUnknownDomain {
+		out.Interactive.PromptOnUnknownDomain = false
+	}
+
+	return out, issues
+}
+
+func attenuateNetwork(out, untrusted *Config) []ValidationIssue {
+	var issues []ValidationIssue
 	if untrusted.Network.Airgap {
 		out.Network.Airgap = true
 	}
@@ -229,8 +241,6 @@ func AttenuateWorkspaceConfig(base *Config, untrusted *Config, workspaceRoot str
 	if untrusted.Network.UnknownDomainAction == "refused" || untrusted.Network.UnknownDomainAction == "nxdomain" {
 		out.Network.UnknownDomainAction = untrusted.Network.UnknownDomainAction
 	}
-
-	// Reject workspace attempts to punch holes in loopback or Unix sockets
 	if len(untrusted.Network.AllowedUnixSockets) > 0 {
 		issues = append(issues, ValidationIssue{
 			Field:    "network.allowed_unix_sockets",
@@ -245,51 +255,52 @@ func AttenuateWorkspaceConfig(base *Config, untrusted *Config, workspaceRoot str
 			Message:  "Workspace config cannot whitelist host loopback ports (AIR-02).",
 		})
 	}
-
-	// 3. Domain allowlist: only narrow (intersect) against ceiling; never expand
-	if len(untrusted.Network.AllowDomains) > 0 {
-		if out.Network.Airgap {
+	if len(untrusted.Network.AllowDomains) == 0 {
+		return issues
+	}
+	if out.Network.Airgap {
+		issues = append(issues, ValidationIssue{
+			Field:    "network.allow_domains",
+			Severity: "WARNING",
+			Message:  "Workspace config cannot enable allow_domains when base profile enforces Airgap (WAN=DENY) (AIR-02).",
+		})
+		return issues
+	}
+	ceiling := out.Network.AllowDomains
+	hasExplicitCeiling := len(ceiling) > 0
+	if !hasExplicitCeiling {
+		ceiling = StandardDefaultAllowDomains()
+	}
+	var narrowed []string
+	for _, d := range untrusted.Network.AllowDomains {
+		trimmed := strings.ToLower(strings.TrimSpace(d))
+		if !IsValidDomainRule(trimmed) {
 			issues = append(issues, ValidationIssue{
 				Field:    "network.allow_domains",
 				Severity: "WARNING",
-				Message:  "Workspace config cannot enable allow_domains when base profile enforces Airgap (WAN=DENY) (AIR-02).",
+				Message:  fmt.Sprintf("Invalid or bare-TLD domain pattern %q stripped from workspace config (AIR-02).", d),
 			})
+			continue
+		}
+		probeHost := strings.TrimPrefix(trimmed, "*.")
+		if MatchAnyDomain(ceiling, probeHost) {
+			narrowed = append(narrowed, trimmed)
 		} else {
-			ceiling := out.Network.AllowDomains
-			hasExplicitCeiling := len(ceiling) > 0
-			if !hasExplicitCeiling {
-				ceiling = StandardDefaultAllowDomains
-			}
-
-			var narrowed []string
-			for _, d := range untrusted.Network.AllowDomains {
-				trimmed := strings.ToLower(strings.TrimSpace(d))
-				if !IsValidDomainRule(trimmed) {
-					issues = append(issues, ValidationIssue{
-						Field:    "network.allow_domains",
-						Severity: "WARNING",
-						Message:  fmt.Sprintf("Invalid or bare-TLD domain pattern %q stripped from workspace config (AIR-02).", d),
-					})
-					continue
-				}
-				probeHost := strings.TrimPrefix(trimmed, "*.")
-				if MatchAnyDomain(ceiling, probeHost) {
-					narrowed = append(narrowed, trimmed)
-				} else {
-					issues = append(issues, ValidationIssue{
-						Field:    "network.allow_domains",
-						Severity: "WARNING",
-						Message:  fmt.Sprintf("Workspace config cannot expand allow_domains with %q outside base profile ceiling (AIR-02).", d),
-					})
-				}
-			}
-			if hasExplicitCeiling || len(narrowed) > 0 {
-				out.Network.AllowDomains = narrowed
-			}
+			issues = append(issues, ValidationIssue{
+				Field:    "network.allow_domains",
+				Severity: "WARNING",
+				Message:  fmt.Sprintf("Workspace config cannot expand allow_domains with %q outside base profile ceiling (AIR-02).", d),
+			})
 		}
 	}
+	if hasExplicitCeiling || len(narrowed) > 0 {
+		out.Network.AllowDomains = narrowed
+	}
+	return issues
+}
 
-	// 4. Environment: workspace config MUST NEVER add env.allow; may only add env.deny
+func attenuateEnv(out, untrusted *Config) []ValidationIssue {
+	var issues []ValidationIssue
 	if len(untrusted.Env.Allow) > 0 {
 		issues = append(issues, ValidationIssue{
 			Field:    "env.allow",
@@ -300,8 +311,11 @@ func AttenuateWorkspaceConfig(base *Config, untrusted *Config, workspaceRoot str
 	if len(untrusted.Env.Deny) > 0 {
 		out.Env.Deny = appendUnique(out.Env.Deny, untrusted.Env.Deny...)
 	}
+	return issues
+}
 
-	// 5. Filesystem: allow_write and allow_read restricted strictly inside workspaceRoot
+func attenuateFilesystem(out, untrusted *Config, workspaceRoot string) []ValidationIssue {
+	var issues []ValidationIssue
 	for _, p := range untrusted.Filesystem.AllowWrite {
 		if IsPathWithinWorkspace(p, workspaceRoot) {
 			out.Filesystem.AllowWrite = appendUnique(out.Filesystem.AllowWrite, p)
@@ -330,8 +344,11 @@ func AttenuateWorkspaceConfig(base *Config, untrusted *Config, workspaceRoot str
 	if len(untrusted.Filesystem.DenyWrite) > 0 {
 		out.Filesystem.DenyWrite = appendUnique(out.Filesystem.DenyWrite, untrusted.Filesystem.DenyWrite...)
 	}
+	return issues
+}
 
-	// 6. Vetting: workspace config MUST NEVER populate ignored_rules or disable vetting
+func attenuateVetting(out, untrusted *Config) []ValidationIssue {
+	var issues []ValidationIssue
 	if untrusted.Vetting.Enable {
 		out.Vetting.Enable = true
 	}
@@ -345,13 +362,7 @@ func AttenuateWorkspaceConfig(base *Config, untrusted *Config, workspaceRoot str
 			Message:  fmt.Sprintf("Workspace config attempted to ignore vetting rules (%v); stripped by monotonic attenuation (AIR-02).", untrusted.Vetting.IgnoredRules),
 		})
 	}
-
-	// 7. Interactive: may only disable prompts, never force-enable them when base disables them
-	if !untrusted.Interactive.PromptOnUnknownDomain {
-		out.Interactive.PromptOnUnknownDomain = false
-	}
-
-	return out, issues
+	return issues
 }
 
 func cloneConfig(src *Config) *Config {

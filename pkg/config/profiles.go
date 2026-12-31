@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -21,9 +22,7 @@ const (
 	ProfileAntiLoopback   = "anti-loopback"
 )
 
-// StandardDefaultAllowDomains lists the essential registries and code repositories
-// required for modern language runtimes (Go, Rust, Node, Python).
-var StandardDefaultAllowDomains = []string{
+var standardDefaultAllowDomains = []string{
 	// Go
 	"proxy.golang.org",
 	"sum.golang.org",
@@ -68,9 +67,13 @@ var StandardDefaultAllowDomains = []string{
 	"codeload.github.com",
 }
 
-// AgentDefaultAllowDomains lists the essential registries and AI model endpoints
-// required for autonomous coding assistants (Claude Code, Cursor, OpenCode, Aider).
-var AgentDefaultAllowDomains = []string{
+// StandardDefaultAllowDomains returns a cloned slice of essential registries and
+// code repositories required for modern language runtimes (Go, Rust, Node, Python).
+func StandardDefaultAllowDomains() []string {
+	return slices.Clone(standardDefaultAllowDomains)
+}
+
+var agentDefaultAllowDomains = []string{
 	"api.anthropic.com",
 	"api.openai.com",
 	"generativelanguage.googleapis.com",
@@ -90,9 +93,13 @@ var AgentDefaultAllowDomains = []string{
 	"api.github.com",
 }
 
-// InfoStealerDefaultDenyPaths enumerates credential dotfiles and IDE/agent secret stores
-// targeted by PolinRider / Contagious Interview info-stealers (RFC-2026-11-27-67).
-var InfoStealerDefaultDenyPaths = []string{
+// AgentDefaultAllowDomains returns a cloned slice of essential registries and AI model
+// endpoints required for autonomous coding assistants.
+func AgentDefaultAllowDomains() []string {
+	return slices.Clone(agentDefaultAllowDomains)
+}
+
+var infoStealerDefaultDenyPaths = []string{
 	"~/.git-credentials",
 	"~/.netrc",
 	"~/.npmrc",
@@ -110,6 +117,12 @@ var InfoStealerDefaultDenyPaths = []string{
 	"~/.config/Cursor",
 	"~/.config/Code",
 	"/run/docker.sock",
+}
+
+// InfoStealerDefaultDenyPaths returns a cloned slice of credential dotfiles and
+// IDE/agent secret stores targeted by info-stealers (RFC-2026-11-27-67).
+func InfoStealerDefaultDenyPaths() []string {
+	return slices.Clone(infoStealerDefaultDenyPaths)
 }
 
 func appendUniquePaths(base []string, extra ...[]string) []string {
@@ -132,8 +145,7 @@ func appendUniquePaths(base []string, extra ...[]string) []string {
 	return out
 }
 
-// AgentDefaultDenyPaths defines forbidden host credential directories.
-var AgentDefaultDenyPaths = appendUniquePaths([]string{
+var agentDefaultDenyPaths = appendUniquePaths([]string{
 	"~/.ssh",
 	"~/.aws",
 	"~/.gnupg",
@@ -142,18 +154,26 @@ var AgentDefaultDenyPaths = appendUniquePaths([]string{
 	"/var/run/docker.sock",
 	".env",
 	".env.*",
-}, InfoStealerDefaultDenyPaths)
+}, infoStealerDefaultDenyPaths)
 
-// AgentDefaultSecrets lists credentials dynamically leased via Locksmith ETX.
-var AgentDefaultSecrets = []string{
+// AgentDefaultDenyPaths returns a cloned slice of forbidden host credential directories.
+func AgentDefaultDenyPaths() []string {
+	return slices.Clone(agentDefaultDenyPaths)
+}
+
+var agentDefaultSecrets = []string{
 	"OPENAI_API_KEY",
 	"ANTHROPIC_API_KEY",
 	"GITHUB_TOKEN",
 	"GEMINI_API_KEY",
 }
 
-// DevAgentDefaultDenyPaths defines forbidden host credential directories for dev-agent.
-var DevAgentDefaultDenyPaths = appendUniquePaths([]string{
+// AgentDefaultSecrets returns a cloned slice of credentials dynamically leased via Locksmith ETX.
+func AgentDefaultSecrets() []string {
+	return slices.Clone(agentDefaultSecrets)
+}
+
+var devAgentDefaultDenyPaths = appendUniquePaths([]string{
 	"~/.ssh",
 	"~/.aws",
 	"~/.gnupg",
@@ -163,19 +183,26 @@ var DevAgentDefaultDenyPaths = appendUniquePaths([]string{
 	"/var/run/docker.sock",
 	".env",
 	".env.*",
-}, InfoStealerDefaultDenyPaths)
+}, infoStealerDefaultDenyPaths)
 
-// DevAgentDefaultSecrets lists credentials dynamically leased via Locksmith ETX for dev-agent.
-var DevAgentDefaultSecrets = []string{
+// DevAgentDefaultDenyPaths returns a cloned slice of forbidden host credential directories for dev-agent.
+func DevAgentDefaultDenyPaths() []string {
+	return slices.Clone(devAgentDefaultDenyPaths)
+}
+
+var devAgentDefaultSecrets = []string{
 	"OPENAI_API_KEY",
 	"ANTHROPIC_API_KEY",
 	"GITHUB_TOKEN",
 	"GEMINI_API_KEY",
 }
 
-// UntrustedAgentDefaultDenyPaths defines forbidden host credential directories, SSH persistence,
-// shell rc files, LaunchAgents, and cron paths for untrusted-agent (RFC-2026-11-27-70).
-var UntrustedAgentDefaultDenyPaths = appendUniquePaths([]string{
+// DevAgentDefaultSecrets returns a cloned slice of credentials dynamically leased via Locksmith ETX for dev-agent.
+func DevAgentDefaultSecrets() []string {
+	return slices.Clone(devAgentDefaultSecrets)
+}
+
+var untrustedAgentDefaultDenyPaths = appendUniquePaths([]string{
 	"~/.ssh",
 	"~/.ssh/authorized_keys",
 	"~/.aws",
@@ -199,10 +226,15 @@ var UntrustedAgentDefaultDenyPaths = appendUniquePaths([]string{
 	"/var/run/docker.sock",
 	".env",
 	".env.*",
-}, InfoStealerDefaultDenyPaths)
+}, infoStealerDefaultDenyPaths)
 
-// MCPGatewayDefaultDenyPaths defines forbidden host credential directories for mcp-gateway (CVE-2026-125926).
-var MCPGatewayDefaultDenyPaths = appendUniquePaths([]string{
+// UntrustedAgentDefaultDenyPaths returns a cloned slice of forbidden host credential directories,
+// SSH persistence, shell rc files, LaunchAgents, and cron paths for untrusted-agent (RFC-2026-11-27-70).
+func UntrustedAgentDefaultDenyPaths() []string {
+	return slices.Clone(untrustedAgentDefaultDenyPaths)
+}
+
+var mcpGatewayDefaultDenyPaths = appendUniquePaths([]string{
 	"~/.ssh",
 	"~/.aws",
 	"~/.gnupg",
@@ -213,10 +245,14 @@ var MCPGatewayDefaultDenyPaths = appendUniquePaths([]string{
 	"/var/run/docker.sock",
 	".env",
 	".env.*",
-}, InfoStealerDefaultDenyPaths)
+}, infoStealerDefaultDenyPaths)
 
-// WebWorkerDefaultShellDenials defines forbidden shell and scripting runtimes for web-worker (AntiFox defense).
-var WebWorkerDefaultShellDenials = []string{
+// MCPGatewayDefaultDenyPaths returns a cloned slice of forbidden host credential directories for mcp-gateway (CVE-2026-125926).
+func MCPGatewayDefaultDenyPaths() []string {
+	return slices.Clone(mcpGatewayDefaultDenyPaths)
+}
+
+var webWorkerDefaultShellDenials = []string{
 	"/bin/sh",
 	"/bin/bash",
 	"/bin/zsh",
@@ -225,6 +261,11 @@ var WebWorkerDefaultShellDenials = []string{
 	"/bin/ksh",
 	"/usr/bin/python3",
 	"/usr/bin/perl",
+}
+
+// WebWorkerDefaultShellDenials returns a cloned slice of forbidden shell and scripting runtimes for web-worker (AntiFox defense).
+func WebWorkerDefaultShellDenials() []string {
+	return slices.Clone(webWorkerDefaultShellDenials)
 }
 
 // IsUntrustedAgentProfile reports whether name resolves to the untrusted-agent profile.
@@ -250,248 +291,149 @@ func GetBuiltinProfile(name string) (*Config, error) {
 	switch norm {
 	case "":
 		return DefaultConfig(), nil
-
 	case ProfileDefault, ProfileStandard, "standard-local-sandbox", "standard_local_sandbox":
-		cfg := DefaultConfig()
-		cfg.Version = "1"
-		cfg.Mode = ModeStrict
-
-		// 1. Network: Pinned modern language runtimes (Go, Rust, Node, Python) package registries & VCS
-		cfg.Network.Airgap = false
-		cfg.Network.AllowDomains = make([]string, len(StandardDefaultAllowDomains))
-		copy(cfg.Network.AllowDomains, StandardDefaultAllowDomains)
-		cfg.Network.UnknownDomainAction = "refused"
-
-		// 2. Filesystem: Enforce read-only root and block host/workspace secrets
-		cfg.Filesystem.DenyRead = make([]string, len(AgentDefaultDenyPaths))
-		copy(cfg.Filesystem.DenyRead, AgentDefaultDenyPaths)
-		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyRead, ".git")
-
-		// 3. Static Analysis: Argus/Siren strict inspection enabled by default (--no-vet opt-out)
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-
-		// 4. Interactive: Non-interactive fail-closed defaults for predictable local sandboxing
-		cfg.Interactive.PromptOnUnknownDomain = false
-		cfg.Interactive.PromptTimeoutSec = 5
-
-		return cfg, nil
-
+		return buildStandardProfile(), nil
 	case ProfileStrict:
-		cfg := DefaultConfig()
-		cfg.Mode = ModeStrict
-		cfg.Filesystem.StrictHome = true
-		cfg.Filesystem.DenyRead = make([]string, len(DevAgentDefaultDenyPaths))
-		copy(cfg.Filesystem.DenyRead, DevAgentDefaultDenyPaths)
-		cfg.Filesystem.DenyWrite = append(append([]string(nil), DevAgentDefaultDenyPaths...), ".git")
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-		return cfg, nil
-
+		return buildStrictProfile(), nil
 	case ProfileAirgap:
-		cfg := DefaultConfig()
-		cfg.Network.Airgap = true
-		cfg.Filesystem.DenyRead = make([]string, len(DevAgentDefaultDenyPaths))
-		copy(cfg.Filesystem.DenyRead, DevAgentDefaultDenyPaths)
-		cfg.Filesystem.DenyWrite = append(append([]string(nil), DevAgentDefaultDenyPaths...), ".git")
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-		return cfg, nil
-
+		return buildAirgapProfile(), nil
 	case ProfileAgent:
-		cfg := DefaultConfig()
-		cfg.Version = "1"
-		cfg.Mode = ModeStrict
-
-		// 1. Network: Pinned AI endpoints and package registries only
-		cfg.Network.Airgap = false
-		cfg.Network.AntiLoopback = true
-		cfg.Network.AllowDomains = make([]string, len(AgentDefaultAllowDomains))
-		copy(cfg.Network.AllowDomains, AgentDefaultAllowDomains)
-		cfg.Network.UnknownDomainAction = "refused"
-
-		// 2. Filesystem: Explicit boundary blocks for credentials and metadata
-		cfg.Filesystem.DenyRead = make([]string, len(AgentDefaultDenyPaths))
-		copy(cfg.Filesystem.DenyRead, AgentDefaultDenyPaths)
-		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyRead, ".git")
-
-		// 3. Static Analysis: Mandatory pre-execution AST inspection via Argus
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-
-		// 4. Interactive: Non-interactive fail-closed defaults for autonomous loops
-		cfg.Interactive.PromptOnUnknownDomain = false
-		cfg.Interactive.PromptTimeoutSec = 5
-
-		return cfg, nil
-
-	case ProfileDevAgent, "dev_agent":
-		cfg := DefaultConfig()
-		cfg.Version = "1"
-		cfg.Mode = ModeStrict
-
-		// 1. Network: Pinned AI endpoints and package registries only
-		cfg.Network.Airgap = false
-		cfg.Network.AntiLoopback = true
-		cfg.Network.AllowDomains = make([]string, len(AgentDefaultAllowDomains))
-		copy(cfg.Network.AllowDomains, AgentDefaultAllowDomains)
-		cfg.Network.UnknownDomainAction = "refused"
-
-		// 2. Filesystem: Explicit boundary blocks for credentials and metadata (including ~/.config/gh)
-		cfg.Filesystem.DenyRead = make([]string, len(DevAgentDefaultDenyPaths))
-		copy(cfg.Filesystem.DenyRead, DevAgentDefaultDenyPaths)
-		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyRead, ".git")
-
-		// 3. Static Analysis: Mandatory pre-execution AST inspection via Argus
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-
-		// 4. Interactive: Non-interactive fail-closed defaults for autonomous loops
-		cfg.Interactive.PromptOnUnknownDomain = false
-		cfg.Interactive.PromptTimeoutSec = 5
-
-		return cfg, nil
-
-	case ProfileAntiLoopback, "anti_loopback", "strict-agent", "strict_agent":
-		cfg := DefaultConfig()
-		cfg.Version = "1"
-		cfg.Mode = ModeStrict
-
-		// 1. Network: Strict Anti-Loopback Confinement (CVE-2026-25253)
-		cfg.Network.Airgap = false
-		cfg.Network.AntiLoopback = true
-		cfg.Network.AllowDomains = make([]string, len(AgentDefaultAllowDomains))
-		copy(cfg.Network.AllowDomains, AgentDefaultAllowDomains)
-		cfg.Network.UnknownDomainAction = "refused"
-
-		// 2. Filesystem: Explicit boundary blocks for credentials and metadata
-		cfg.Filesystem.DenyRead = make([]string, len(DevAgentDefaultDenyPaths))
-		copy(cfg.Filesystem.DenyRead, DevAgentDefaultDenyPaths)
-		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyRead, ".git")
-
-		// 3. Static Analysis: Mandatory pre-execution AST inspection via Argus
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-
-		// 4. Interactive: Non-interactive fail-closed defaults for autonomous loops
-		cfg.Interactive.PromptOnUnknownDomain = false
-		cfg.Interactive.PromptTimeoutSec = 5
-
-		return cfg, nil
-
+		return buildAgentProfile(agentDefaultDenyPaths), nil
+	case ProfileDevAgent, "dev_agent", ProfileAntiLoopback, "anti_loopback", "strict-agent", "strict_agent":
+		return buildAgentProfile(devAgentDefaultDenyPaths), nil
 	case ProfileMCPGateway, "mcp_gateway":
-		cfg := DefaultConfig()
-		cfg.Version = "1"
-		cfg.Mode = ModeStrict
-
-		// 1. Network: Anti-loopback enforced (CVE-2026-125926), LLM & standard registries
-		cfg.Network.Airgap = false
-		cfg.Network.AntiLoopback = true
-		cfg.Network.AllowDomains = make([]string, len(AgentDefaultAllowDomains))
-		copy(cfg.Network.AllowDomains, AgentDefaultAllowDomains)
-		cfg.Network.UnknownDomainAction = "refused"
-
-		// 2. Filesystem: Strict credential and socket masks
-		cfg.Filesystem.DenyRead = make([]string, len(MCPGatewayDefaultDenyPaths))
-		copy(cfg.Filesystem.DenyRead, MCPGatewayDefaultDenyPaths)
-		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyRead, ".git")
-
-		// 3. Static Analysis: Mandatory pre-execution AST inspection via Argus
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-
-		// 4. Interactive: Non-interactive fail-closed defaults
-		cfg.Interactive.PromptOnUnknownDomain = false
-		cfg.Interactive.PromptTimeoutSec = 5
-
-		return cfg, nil
-
+		return buildMCPGatewayProfile(), nil
 	case ProfileWebWorker, "web_worker":
-		cfg := DefaultConfig()
-		cfg.Version = "1"
-		cfg.Mode = ModeStrict
-
-		// 1. Network: Pinned language runtimes / registries by default
-		cfg.Network.Airgap = false
-		cfg.Network.AllowDomains = make([]string, len(StandardDefaultAllowDomains))
-		copy(cfg.Network.AllowDomains, StandardDefaultAllowDomains)
-		cfg.Network.UnknownDomainAction = "refused"
-
-		// 2. Filesystem: Confined read access with shell execution blockers (AntiFox defense) and credential masking
-		cfg.Filesystem.DenyRead = make([]string, 0, len(DevAgentDefaultDenyPaths)+len(WebWorkerDefaultShellDenials))
-		cfg.Filesystem.DenyRead = append(cfg.Filesystem.DenyRead, DevAgentDefaultDenyPaths...)
-		cfg.Filesystem.DenyRead = append(cfg.Filesystem.DenyRead, WebWorkerDefaultShellDenials...)
-		cfg.Filesystem.DenyWrite = make([]string, 0, len(DevAgentDefaultDenyPaths)+len(WebWorkerDefaultShellDenials)+1)
-		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyWrite, DevAgentDefaultDenyPaths...)
-		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyWrite, ".git")
-		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyWrite, WebWorkerDefaultShellDenials...)
-
-		// 3. Static Analysis: Mandatory pre-execution AST inspection via Argus
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-
-		// 4. Interactive: Non-interactive fail-closed defaults
-		cfg.Interactive.PromptOnUnknownDomain = false
-		cfg.Interactive.PromptTimeoutSec = 5
-
-		return cfg, nil
-
+		return buildWebWorkerProfile(), nil
 	case ProfileMCP, "mcp-wrap", "mcp_wrap":
-		cfg := DefaultConfig()
-		cfg.Version = "1"
-		cfg.Mode = ModeStrict
-
-		// 1. Network: Loopback & UDS allowed, zero WAN egress by default
-		cfg.Network.Airgap = false
-		cfg.Network.AntiLoopback = false
-		cfg.Network.AllowDomains = nil
-		cfg.Network.UnknownDomainAction = "refused"
-
-		// 2. Filesystem: Strict credential and socket masks
-		cfg.Filesystem.DenyRead = make([]string, len(MCPGatewayDefaultDenyPaths))
-		copy(cfg.Filesystem.DenyRead, MCPGatewayDefaultDenyPaths)
-		cfg.Filesystem.DenyWrite = append(cfg.Filesystem.DenyRead, ".git")
-
-		// 3. Static Analysis: Strict pre-execution command vetting enabled by default (--no-vet opt-out)
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-
-		// 4. Interactive: Non-interactive fail-closed defaults
-		cfg.Interactive.PromptOnUnknownDomain = false
-		cfg.Interactive.PromptTimeoutSec = 5
-
-		return cfg, nil
-
+		return buildMCPProfile(), nil
 	case ProfileUntrustedAgent, "untrusted_agent", ProfileSkillInstall, "skill_install":
-		cfg := DefaultConfig()
-		cfg.Version = "1"
-		cfg.Mode = ModeStrict
-
-		// 1. Network: Default WAN=DENY (airgap=true) until explicit --allow-egress or --keyless-proxy is declared
-		cfg.Network.Airgap = true
-		cfg.Network.AntiLoopback = true
-		cfg.Network.AllowDomains = nil
-		cfg.Network.UnknownDomainAction = "refused"
-
-		// 2. Filesystem: Default-deny $HOME (--strict-home) + host credential, SSH persistence, shell rc, LaunchAgents & cron lockdown
-		cfg.Filesystem.StrictHome = true
-		cfg.Filesystem.DenyRead = make([]string, len(UntrustedAgentDefaultDenyPaths))
-		copy(cfg.Filesystem.DenyRead, UntrustedAgentDefaultDenyPaths)
-		cfg.Filesystem.DenyWrite = append(append([]string(nil), UntrustedAgentDefaultDenyPaths...), ".git")
-
-		// 3. Static Analysis: Mandatory strict pre-execution inspection
-		cfg.Vetting.Enable = true
-		cfg.Vetting.Strict = true
-
-		// 4. Interactive: Non-interactive fail-closed defaults
-		cfg.Interactive.PromptOnUnknownDomain = false
-		cfg.Interactive.PromptTimeoutSec = 5
-
-		return cfg, nil
-
+		return buildUntrustedAgentProfile(), nil
 	default:
 		return nil, fmt.Errorf("unknown execution profile %q (available: standard, agent, dev-agent, untrusted-agent, skill-install, mcp-gateway, mcp, web-worker, strict, airgap, anti-loopback, default)", name)
 	}
+}
+
+func buildStandardProfile() *Config {
+	cfg := DefaultConfig()
+	cfg.Version = "1"
+	cfg.Mode = ModeStrict
+	cfg.Network.Airgap = false
+	cfg.Network.AllowDomains = StandardDefaultAllowDomains()
+	cfg.Network.UnknownDomainAction = "refused"
+	cfg.Filesystem.DenyRead = AgentDefaultDenyPaths()
+	cfg.Filesystem.DenyWrite = append(AgentDefaultDenyPaths(), ".git")
+	cfg.Vetting.Enable = true
+	cfg.Vetting.Strict = true
+	cfg.Interactive.PromptOnUnknownDomain = false
+	cfg.Interactive.PromptTimeoutSec = 5
+	return cfg
+}
+
+func buildStrictProfile() *Config {
+	cfg := DefaultConfig()
+	cfg.Mode = ModeStrict
+	cfg.Filesystem.StrictHome = true
+	cfg.Filesystem.DenyRead = DevAgentDefaultDenyPaths()
+	cfg.Filesystem.DenyWrite = append(DevAgentDefaultDenyPaths(), ".git")
+	cfg.Vetting.Enable = true
+	cfg.Vetting.Strict = true
+	return cfg
+}
+
+func buildAirgapProfile() *Config {
+	cfg := DefaultConfig()
+	cfg.Network.Airgap = true
+	cfg.Filesystem.DenyRead = DevAgentDefaultDenyPaths()
+	cfg.Filesystem.DenyWrite = append(DevAgentDefaultDenyPaths(), ".git")
+	cfg.Vetting.Enable = true
+	cfg.Vetting.Strict = true
+	return cfg
+}
+
+func buildAgentProfile(denyPaths []string) *Config {
+	cfg := DefaultConfig()
+	cfg.Version = "1"
+	cfg.Mode = ModeStrict
+	cfg.Network.Airgap = false
+	cfg.Network.AntiLoopback = true
+	cfg.Network.AllowDomains = AgentDefaultAllowDomains()
+	cfg.Network.UnknownDomainAction = "refused"
+	cfg.Filesystem.DenyRead = slices.Clone(denyPaths)
+	cfg.Filesystem.DenyWrite = append(slices.Clone(denyPaths), ".git")
+	cfg.Vetting.Enable = true
+	cfg.Vetting.Strict = true
+	cfg.Interactive.PromptOnUnknownDomain = false
+	cfg.Interactive.PromptTimeoutSec = 5
+	return cfg
+}
+
+func buildMCPGatewayProfile() *Config {
+	cfg := DefaultConfig()
+	cfg.Version = "1"
+	cfg.Mode = ModeStrict
+	cfg.Network.Airgap = false
+	cfg.Network.AntiLoopback = true
+	cfg.Network.AllowDomains = AgentDefaultAllowDomains()
+	cfg.Network.UnknownDomainAction = "refused"
+	cfg.Filesystem.DenyRead = MCPGatewayDefaultDenyPaths()
+	cfg.Filesystem.DenyWrite = append(MCPGatewayDefaultDenyPaths(), ".git")
+	cfg.Vetting.Enable = true
+	cfg.Vetting.Strict = true
+	cfg.Interactive.PromptOnUnknownDomain = false
+	cfg.Interactive.PromptTimeoutSec = 5
+	return cfg
+}
+
+func buildWebWorkerProfile() *Config {
+	cfg := DefaultConfig()
+	cfg.Version = "1"
+	cfg.Mode = ModeStrict
+	cfg.Network.Airgap = false
+	cfg.Network.AllowDomains = StandardDefaultAllowDomains()
+	cfg.Network.UnknownDomainAction = "refused"
+	cfg.Filesystem.DenyRead = append(DevAgentDefaultDenyPaths(), webWorkerDefaultShellDenials...)
+	cfg.Filesystem.DenyWrite = append(append(DevAgentDefaultDenyPaths(), ".git"), webWorkerDefaultShellDenials...)
+	cfg.Vetting.Enable = true
+	cfg.Vetting.Strict = true
+	cfg.Interactive.PromptOnUnknownDomain = false
+	cfg.Interactive.PromptTimeoutSec = 5
+	return cfg
+}
+
+func buildMCPProfile() *Config {
+	cfg := DefaultConfig()
+	cfg.Version = "1"
+	cfg.Mode = ModeStrict
+	cfg.Network.Airgap = false
+	cfg.Network.AntiLoopback = false
+	cfg.Network.AllowDomains = nil
+	cfg.Network.UnknownDomainAction = "refused"
+	cfg.Filesystem.DenyRead = MCPGatewayDefaultDenyPaths()
+	cfg.Filesystem.DenyWrite = append(MCPGatewayDefaultDenyPaths(), ".git")
+	cfg.Vetting.Enable = true
+	cfg.Vetting.Strict = true
+	cfg.Interactive.PromptOnUnknownDomain = false
+	cfg.Interactive.PromptTimeoutSec = 5
+	return cfg
+}
+
+func buildUntrustedAgentProfile() *Config {
+	cfg := DefaultConfig()
+	cfg.Version = "1"
+	cfg.Mode = ModeStrict
+	cfg.Network.Airgap = true
+	cfg.Network.AntiLoopback = true
+	cfg.Network.AllowDomains = nil
+	cfg.Network.UnknownDomainAction = "refused"
+	cfg.Filesystem.StrictHome = true
+	cfg.Filesystem.DenyRead = UntrustedAgentDefaultDenyPaths()
+	cfg.Filesystem.DenyWrite = append(UntrustedAgentDefaultDenyPaths(), ".git")
+	cfg.Vetting.Enable = true
+	cfg.Vetting.Strict = true
+	cfg.Interactive.PromptOnUnknownDomain = false
+	cfg.Interactive.PromptTimeoutSec = 5
+	return cfg
 }
 
 // MergeProfiles overlays a custom policy on top of a base profile.

@@ -5,7 +5,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/bonjoski/airlock/pkg/epvp"
 	"github.com/bonjoski/airlock/pkg/mcp"
@@ -14,13 +17,20 @@ import (
 )
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(runCLI(ctx, os.Stdin, os.Stdout, os.Stderr))
+}
+
+func runCLI(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int {
 	if _, _, err := epvp.LoadFromEnv(); err != nil {
-		fmt.Fprintf(os.Stderr, "airlock-mcp: %s\n", ux.SanitizeSingleLine(err.Error()))
-		os.Exit(ux.ExitPolicyBlocked)
+		_, _ = fmt.Fprintf(stderr, "airlock-mcp: %s\n", ux.SanitizeSingleLine(err.Error()))
+		return ux.ExitPolicyBlocked
 	}
-	server := mcp.NewServer(os.Stdin, os.Stdout, mcp.WithVersion(version.Version))
-	if err := server.Serve(context.Background()); err != nil {
-		fmt.Fprintf(os.Stderr, "airlock-mcp: server error: %v\n", err)
-		os.Exit(1)
+	server := mcp.NewServer(stdin, stdout, mcp.WithVersion(version.Version))
+	if err := server.Serve(ctx); err != nil {
+		_, _ = fmt.Fprintf(stderr, "airlock-mcp: server error: %v\n", err)
+		return 1
 	}
+	return 0
 }

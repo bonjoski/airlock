@@ -127,70 +127,77 @@ func IsDenied(key string, denyList []string) bool {
 // Sanitize filters host environment variables, purges unsafe relative entries from PATH,
 // injects virtual paths, deduplicates keys, and exports the nesting sentinel __AIRLOCK_ACTIVE=1.
 func (s *DefaultSanitizer) Sanitize(hostEnv []string) []string {
-	denySet := make(map[string]bool, len(s.config.DenyEnv)*2)
-	for _, d := range s.config.DenyEnv {
-		trimmed := strings.TrimSpace(d)
-		if trimmed != "" {
+	denySet, keepSet := buildEnvFilterSets(s.config.DenyEnv, s.config.KeepEnv)
+	order := make([]string, 0, len(hostEnv)+24)
+	entries := make(map[string]envKVPair, len(hostEnv)+24)
+
+	setEnv := func(key, val string) {
+		ck := canonicalEnvKey(key)
+		if _, exists := entries[ck]; !exists {
+			order = append(order, ck)
+		}
+		entries[ck] = envKVPair{key: key, val: val}
+	}
+
+	filterHostEnv(hostEnv, denySet, keepSet, setEnv)
+	s.injectVirtualAndCacheEnv(setEnv)
+	s.injectProxyAndTLSEnv(entries, denySet, setEnv)
+	setEnv("__AIRLOCK_ACTIVE", "1")
+
+	result := make([]string, 0, len(order))
+	for _, ck := range order {
+		pair := entries[ck]
+		result = append(result, pair.key+"="+pair.val)
+	}
+	return result
+}
+
+type envKVPair struct {
+	key string
+	val string
+}
+
+func canonicalEnvKey(k string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToUpper(k)
+	}
+	return k
+}
+
+func buildEnvFilterSets(denyEnv, keepEnv []string) (denySet, keepSet map[string]bool) {
+	denySet = make(map[string]bool, len(denyEnv)*2)
+	for _, d := range denyEnv {
+		if trimmed := strings.TrimSpace(d); trimmed != "" {
 			denySet[trimmed] = true
 			denySet[strings.ToUpper(trimmed)] = true
 		}
 	}
-
-	keepSet := make(map[string]bool, len(s.config.KeepEnv))
-	for _, k := range s.config.KeepEnv {
-		trimmed := strings.TrimSpace(k)
-		if trimmed != "" && !denySet[trimmed] && !denySet[strings.ToUpper(trimmed)] {
+	keepSet = make(map[string]bool, len(keepEnv))
+	for _, k := range keepEnv {
+		if trimmed := strings.TrimSpace(k); trimmed != "" && !denySet[trimmed] && !denySet[strings.ToUpper(trimmed)] {
 			keepSet[trimmed] = true
 		}
 	}
+	return denySet, keepSet
+}
 
-	type kvPair struct {
-		key string
-		val string
-	}
-	order := make([]string, 0, len(hostEnv)+24)
-	entries := make(map[string]kvPair, len(hostEnv)+24)
-
-	canonicalKey := func(k string) string {
-		if runtime.GOOS == "windows" {
-			return strings.ToUpper(k)
-		}
-		return k
-	}
-
-	setEnv := func(key, val string) {
-		ck := canonicalKey(key)
-		if _, exists := entries[ck]; !exists {
-			order = append(order, ck)
-		}
-		entries[ck] = kvPair{key: key, val: val}
-	}
-
+func filterHostEnv(hostEnv []string, denySet, keepSet map[string]bool, setEnv func(key, val string)) {
 	for _, entry := range hostEnv {
 		idx := strings.Index(entry, "=")
 		if idx == -1 {
 			continue
 		}
-		key := entry[:idx]
-		val := entry[idx+1:]
+		key, val := entry[:idx], entry[idx+1:]
 		keyUpper := strings.ToUpper(key)
-
-		// Never inherit untrusted nesting sentinel or host-only canary manifest path from caller environment (AIR-03 / RFC-2026-11-27-69)
 		if keyUpper == "__AIRLOCK_ACTIVE" || keyUpper == "AIRLOCK_CANARY_MANIFEST" {
 			continue
 		}
-
-		// Explicit deny list takes absolute priority
 		if denySet[key] || denySet[keyUpper] {
 			continue
 		}
-
-		// Block GIT_CONFIG_* injection unless explicitly requested via KeepEnv (AIR-08)
 		if strings.HasPrefix(keyUpper, "GIT_CONFIG_") && !keepSet[key] {
 			continue
 		}
-
-		// Explicit keep-env overrides take precedence
 		if keepSet[key] || (runtime.GOOS == "windows" && keepSet[keyUpper]) {
 			if keyUpper == "PATH" {
 				val = SanitizePath(val)
@@ -198,26 +205,20 @@ func (s *DefaultSanitizer) Sanitize(hostEnv []string) []string {
 			setEnv(key, val)
 			continue
 		}
-
-		// Drop variables not on the allowlist (e.g. AWS_*, DATABASE_URL, GITHUB_TOKEN)
 		if !SafeEnvAllowlist[key] && !SafeEnvAllowlist[keyUpper] {
 			continue
 		}
-
-		// Sanitize PATH to eliminate relative trojan binaries
 		if keyUpper == "PATH" {
 			val = SanitizePath(val)
 		}
-
-		// HOME, USERPROFILE, TMPDIR, TEMP, TMP are overridden with virtual paths below
 		if keyUpper == "HOME" || keyUpper == "TMPDIR" || keyUpper == "USERPROFILE" || keyUpper == "TEMP" || keyUpper == "TMP" {
 			continue
 		}
-
 		setEnv(key, val)
 	}
+}
 
-	// Inject virtual paths
+func (s *DefaultSanitizer) injectVirtualAndCacheEnv(setEnv func(key, val string)) {
 	if s.config.VirtualHome != "" {
 		setEnv("HOME", s.config.VirtualHome)
 		if runtime.GOOS == "windows" {
@@ -231,65 +232,52 @@ func (s *DefaultSanitizer) Sanitize(hostEnv []string) []string {
 			setEnv("TMP", s.config.ScratchDir)
 		}
 	}
-
-	// Inject cache redirects to ephemeral staging layer (V-12, AIR-08: overwrites inherited GOCACHE/GOMODCACHE)
-	if s.config.StagingCache != "" {
-		setEnv("npm_config_cache", filepath.Join(s.config.StagingCache, "npm"))
-		setEnv("YARN_CACHE_FOLDER", filepath.Join(s.config.StagingCache, "yarn"))
-		setEnv("PIP_CACHE_DIR", filepath.Join(s.config.StagingCache, "pip"))
-		setEnv("UV_CACHE_DIR", filepath.Join(s.config.StagingCache, "uv"))
-		setEnv("CARGO_TARGET_DIR", filepath.Join(s.config.StagingCache, "cargo-target"))
-		setEnv("GOCACHE", filepath.Join(s.config.StagingCache, "go-build"))
-		setEnv("GOMODCACHE", filepath.Join(s.config.StagingCache, "go-mod"))
-		setEnv("pnpm_config_store_dir", filepath.Join(s.config.StagingCache, "pnpm-store"))
-		setEnv("pnpm_config_cache_dir", filepath.Join(s.config.StagingCache, "pnpm-cache"))
-		setEnv("PNPM_HOME", filepath.Join(s.config.StagingCache, "pnpm-home"))
-		setEnv("GRADLE_USER_HOME", filepath.Join(s.config.StagingCache, "gradle"))
-		setEnv("MAVEN_OPTS", "-Dmaven.repo.local="+filepath.Join(s.config.StagingCache, "m2", "repository"))
-		setEnv("NUGET_PACKAGES", filepath.Join(s.config.StagingCache, "nuget", "packages"))
-		setEnv("DOTNET_CLI_HOME", filepath.Join(s.config.StagingCache, "dotnet"))
-		setEnv("GEM_HOME", filepath.Join(s.config.StagingCache, "gem"))
-		setEnv("BUNDLE_PATH", filepath.Join(s.config.StagingCache, "bundle"))
-		setEnv("SWIFTPM_CACHE_DIR", filepath.Join(s.config.StagingCache, "swiftpm"))
-		setEnv("CP_CACHE_DIR", filepath.Join(s.config.StagingCache, "cocoapods"))
-		setEnv("HELM_CACHE_HOME", filepath.Join(s.config.StagingCache, "helm"))
+	if s.config.StagingCache == "" {
+		return
 	}
+	cacheVars := [][2]string{
+		{"npm_config_cache", filepath.Join(s.config.StagingCache, "npm")},
+		{"YARN_CACHE_FOLDER", filepath.Join(s.config.StagingCache, "yarn")},
+		{"PIP_CACHE_DIR", filepath.Join(s.config.StagingCache, "pip")},
+		{"UV_CACHE_DIR", filepath.Join(s.config.StagingCache, "uv")},
+		{"CARGO_TARGET_DIR", filepath.Join(s.config.StagingCache, "cargo-target")},
+		{"GOCACHE", filepath.Join(s.config.StagingCache, "go-build")},
+		{"GOMODCACHE", filepath.Join(s.config.StagingCache, "go-mod")},
+		{"pnpm_config_store_dir", filepath.Join(s.config.StagingCache, "pnpm-store")},
+		{"pnpm_config_cache_dir", filepath.Join(s.config.StagingCache, "pnpm-cache")},
+		{"PNPM_HOME", filepath.Join(s.config.StagingCache, "pnpm-home")},
+		{"GRADLE_USER_HOME", filepath.Join(s.config.StagingCache, "gradle")},
+		{"MAVEN_OPTS", "-Dmaven.repo.local=" + filepath.Join(s.config.StagingCache, "m2", "repository")},
+		{"NUGET_PACKAGES", filepath.Join(s.config.StagingCache, "nuget", "packages")},
+		{"DOTNET_CLI_HOME", filepath.Join(s.config.StagingCache, "dotnet")},
+		{"GEM_HOME", filepath.Join(s.config.StagingCache, "gem")},
+		{"BUNDLE_PATH", filepath.Join(s.config.StagingCache, "bundle")},
+		{"SWIFTPM_CACHE_DIR", filepath.Join(s.config.StagingCache, "swiftpm")},
+		{"CP_CACHE_DIR", filepath.Join(s.config.StagingCache, "cocoapods")},
+		{"HELM_CACHE_HOME", filepath.Join(s.config.StagingCache, "helm")},
+	}
+	for _, kv := range cacheVars {
+		setEnv(kv[0], kv[1])
+	}
+}
 
-	// Inject proxy configuration if active
+func (s *DefaultSanitizer) injectProxyAndTLSEnv(entries map[string]envKVPair, denySet map[string]bool, setEnv func(key, val string)) {
 	if s.config.ProxyURL != "" {
-		setEnv("HTTP_PROXY", s.config.ProxyURL)
-		setEnv("HTTPS_PROXY", s.config.ProxyURL)
-		setEnv("http_proxy", s.config.ProxyURL)
-		setEnv("https_proxy", s.config.ProxyURL)
-		setEnv("npm_config_proxy", s.config.ProxyURL)
-		setEnv("PIP_PROXY", s.config.ProxyURL)
+		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "npm_config_proxy", "PIP_PROXY"} {
+			setEnv(k, s.config.ProxyURL)
+		}
 	}
-
-	// Inject DNS interceptor address for tools that honour it
 	if s.config.DNSResolverAddress != "" {
 		setEnv("AIRLOCK_DNS", s.config.DNSResolverAddress)
 	}
-
-	// Inject TLS root certificate fallbacks for sandboxed runtimes (e.g. macOS Seatbelt blocking securityd)
-	if _, hasSSLCert := entries[canonicalKey("SSL_CERT_FILE")]; !hasSSLCert && !denySet["SSL_CERT_FILE"] {
+	if _, hasSSLCert := entries[canonicalEnvKey("SSL_CERT_FILE")]; !hasSSLCert && !denySet["SSL_CERT_FILE"] {
 		if _, err := os.Stat("/etc/ssl/cert.pem"); err == nil {
 			setEnv("SSL_CERT_FILE", "/etc/ssl/cert.pem")
 		}
 	}
-	if _, hasGODEBUG := entries[canonicalKey("GODEBUG")]; !hasGODEBUG && !denySet["GODEBUG"] {
+	if _, hasGODEBUG := entries[canonicalEnvKey("GODEBUG")]; !hasGODEBUG && !denySet["GODEBUG"] {
 		setEnv("GODEBUG", "x509usefallbackroots=1")
 	}
-
-	// Export nesting sentinel to prevent recursive sandboxing crashes in agent loops
-	setEnv("__AIRLOCK_ACTIVE", "1")
-
-	result := make([]string, 0, len(order))
-	for _, ck := range order {
-		pair := entries[ck]
-		result = append(result, pair.key+"="+pair.val)
-	}
-
-	return result
 }
 
 // SanitizePath strips relative directories (e.g. ".", "./bin", "node_modules/.bin")

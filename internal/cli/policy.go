@@ -1,19 +1,14 @@
-package main
+package cli
 
 import (
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/bonjoski/airlock/pkg/epvp"
 	"github.com/bonjoski/airlock/pkg/ux"
 )
-
-func runPolicy(args []string, stdout, stderr io.Writer) int {
-	return runPolicyWithStdin(args, os.Stdin, stdout, stderr)
-}
 
 func runPolicyWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	usage := `Usage: airlock policy <manifest|validate> [flags]

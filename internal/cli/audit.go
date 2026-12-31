@@ -1,8 +1,9 @@
-package main
+package cli
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -16,11 +17,7 @@ import (
 	"github.com/bonjoski/airlock/pkg/ux"
 )
 
-func handleAudit(args []string) {
-	os.Exit(runAudit(args, os.Stdout, os.Stderr))
-}
-
-func runAudit(args []string, stdout, stderr io.Writer) int {
+func runAuditWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printAuditUsage(stdout)
 		return ux.ExitSuccess
@@ -33,7 +30,7 @@ func runAudit(args []string, stdout, stderr io.Writer) int {
 	case "list":
 		return runAuditList(subArgs, stdout, stderr)
 	case "tail":
-		return runAuditTail(subArgs, stdout, stderr)
+		return runAuditTail(ctx, subArgs, stdout, stderr)
 	case "stats":
 		return runAuditStats(subArgs, stdout, stderr)
 	case "export":
@@ -120,13 +117,13 @@ func runAuditList(args []string, stdout, stderr io.Writer) int {
 
 	engine, err := audit.DefaultQueryEngine()
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: %v\n", err)
 		return ux.ExitError
 	}
 
 	sinceTime, err := parseSinceTime(*sinceStr)
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: %v\n", err)
 		return ux.ExitUsage
 	}
 
@@ -140,7 +137,7 @@ func runAuditList(args []string, stdout, stderr io.Writer) int {
 
 	records, err := engine.Query(filter)
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: failed to query logs: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: failed to query logs: %v\n", err)
 		return ux.ExitError
 	}
 	if records == nil {
@@ -151,7 +148,7 @@ func runAuditList(args []string, stdout, stderr io.Writer) int {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(records); err != nil {
-			fmt.Fprintf(stderr, "airlock audit: failed to output JSON: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "airlock audit: failed to output JSON: %v\n", err)
 			return ux.ExitError
 		}
 		return ux.ExitSuccess
@@ -159,22 +156,22 @@ func runAuditList(args []string, stdout, stderr io.Writer) int {
 
 	if len(records) == 0 {
 		if !*quiet {
-			fmt.Fprintln(stdout, "No audit records matching criteria found.")
+			_, _ = fmt.Fprintln(stdout, "No audit records matching criteria found.")
 		}
 		return ux.ExitSuccess
 	}
 
 	if !*quiet {
-		fmt.Fprintf(stdout, "%-19s  %-18s  %-7s  %s\n", "TIMESTAMP", "TYPE", "STATUS", "SUMMARY")
-		fmt.Fprintf(stdout, "%-19s  %-18s  %-7s  %s\n", "-------------------", "------------------", "-------", "----------------------------------------")
+		_, _ = fmt.Fprintf(stdout, "%-19s  %-18s  %-7s  %s\n", "TIMESTAMP", "TYPE", "STATUS", "SUMMARY")
+		_, _ = fmt.Fprintf(stdout, "%-19s  %-18s  %-7s  %s\n", "-------------------", "------------------", "-------", "----------------------------------------")
 	}
 	for _, rec := range records {
-		fmt.Fprintln(stdout, audit.FormatEntryLine(rec))
+		_, _ = fmt.Fprintln(stdout, audit.FormatEntryLine(rec))
 	}
 	return ux.ExitSuccess
 }
 
-func runAuditTail(args []string, stdout, stderr io.Writer) int {
+func runAuditTail(parentCtx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("airlock audit tail", flag.ContinueOnError)
 	lines := fs.Int("n", 10, "Number of preceding lines to show")
 	fs.IntVar(lines, "lines", 10, "Number of preceding lines to show")
@@ -193,14 +190,14 @@ func runAuditTail(args []string, stdout, stderr io.Writer) int {
 
 	engine, err := audit.DefaultQueryEngine()
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: %v\n", err)
 		return ux.ExitError
 	}
 
 	if effectiveJSON && !*follow {
 		records, err := engine.Query(audit.Filter{Limit: *lines})
 		if err != nil {
-			fmt.Fprintf(stderr, "airlock audit: failed to query logs: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "airlock audit: failed to query logs: %v\n", err)
 			return ux.ExitError
 		}
 		if records == nil {
@@ -216,11 +213,11 @@ func runAuditTail(args []string, stdout, stderr io.Writer) int {
 		return ux.ExitSuccess
 	}
 
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, cancel := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if err := engine.Tail(ctx, *lines, *follow, stdout); err != nil && err != context.Canceled {
-		fmt.Fprintf(stderr, "airlock audit: tail error: %v\n", err)
+	if err := engine.Tail(ctx, *lines, *follow, stdout); err != nil && !errors.Is(err, context.Canceled) {
+		_, _ = fmt.Fprintf(stderr, "airlock audit: tail error: %v\n", err)
 		return ux.ExitError
 	}
 	return ux.ExitSuccess
@@ -242,19 +239,19 @@ func runAuditStats(args []string, stdout, stderr io.Writer) int {
 
 	engine, err := audit.DefaultQueryEngine()
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: %v\n", err)
 		return ux.ExitError
 	}
 
 	sinceTime, err := parseSinceTime(*sinceStr)
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: %v\n", err)
 		return ux.ExitUsage
 	}
 
 	stats, err := engine.Stats(audit.Filter{Since: sinceTime})
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: failed to calculate stats: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: failed to calculate stats: %v\n", err)
 		return ux.ExitError
 	}
 
@@ -262,43 +259,43 @@ func runAuditStats(args []string, stdout, stderr io.Writer) int {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(stats); err != nil {
-			fmt.Fprintf(stderr, "airlock audit: failed to output JSON: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "airlock audit: failed to output JSON: %v\n", err)
 			return ux.ExitError
 		}
 		return ux.ExitSuccess
 	}
 
 	if *quiet {
-		fmt.Fprintf(stdout, "records=%d executions=%d denied_egress=%d blocked_dns=%d violations=%d\n",
+		_, _ = fmt.Fprintf(stdout, "records=%d executions=%d denied_egress=%d blocked_dns=%d violations=%d\n",
 			stats.TotalRecords, stats.TotalExecutions, stats.DeniedEgressAttempts, stats.BlockedDNSTunneling, stats.SecurityEvents)
 		return ux.ExitSuccess
 	}
 
-	fmt.Fprintln(stdout, "Airlock Audit Telemetry Summary")
-	fmt.Fprintln(stdout, "===============================")
-	fmt.Fprintf(stdout, "Total Records:               %d\n", stats.TotalRecords)
-	fmt.Fprintf(stdout, "Total Executions:            %d\n", stats.TotalExecutions)
-	fmt.Fprintf(stdout, "Allowed Network Egress:      %d\n", stats.AllowedEgressAttempts)
-	fmt.Fprintf(stdout, "Denied Network Egress:       %d\n", stats.DeniedEgressAttempts)
-	fmt.Fprintf(stdout, "Allowed DNS Queries:         %d\n", stats.AllowedDNSQueries)
-	fmt.Fprintf(stdout, "Blocked DNS Tunneling:       %d\n", stats.BlockedDNSTunneling)
-	fmt.Fprintf(stdout, "Security Policy Violations:  %d\n", stats.SecurityEvents)
+	_, _ = fmt.Fprintln(stdout, "Airlock Audit Telemetry Summary")
+	_, _ = fmt.Fprintln(stdout, "===============================")
+	_, _ = fmt.Fprintf(stdout, "Total Records:               %d\n", stats.TotalRecords)
+	_, _ = fmt.Fprintf(stdout, "Total Executions:            %d\n", stats.TotalExecutions)
+	_, _ = fmt.Fprintf(stdout, "Allowed Network Egress:      %d\n", stats.AllowedEgressAttempts)
+	_, _ = fmt.Fprintf(stdout, "Denied Network Egress:       %d\n", stats.DeniedEgressAttempts)
+	_, _ = fmt.Fprintf(stdout, "Allowed DNS Queries:         %d\n", stats.AllowedDNSQueries)
+	_, _ = fmt.Fprintf(stdout, "Blocked DNS Tunneling:       %d\n", stats.BlockedDNSTunneling)
+	_, _ = fmt.Fprintf(stdout, "Security Policy Violations:  %d\n", stats.SecurityEvents)
 
-	fmt.Fprintln(stdout, "\nTop Accessed Domains:")
+	_, _ = fmt.Fprintln(stdout, "\nTop Accessed Domains:")
 	if len(stats.TopDomains) == 0 {
-		fmt.Fprintln(stdout, "  (none)")
+		_, _ = fmt.Fprintln(stdout, "  (none)")
 	} else {
 		for i, dom := range stats.TopDomains {
-			fmt.Fprintf(stdout, "  %d. %-30s (%d)\n", i+1, dom.Domain, dom.Count)
+			_, _ = fmt.Fprintf(stdout, "  %d. %-30s (%d)\n", i+1, dom.Domain, dom.Count)
 		}
 	}
 
-	fmt.Fprintln(stdout, "\nTop Executed Commands:")
+	_, _ = fmt.Fprintln(stdout, "\nTop Executed Commands:")
 	if len(stats.TopCommands) == 0 {
-		fmt.Fprintln(stdout, "  (none)")
+		_, _ = fmt.Fprintln(stdout, "  (none)")
 	} else {
 		for i, cmd := range stats.TopCommands {
-			fmt.Fprintf(stdout, "  %d. %-30s (%d)\n", i+1, cmd.Command, cmd.Count)
+			_, _ = fmt.Fprintf(stdout, "  %d. %-30s (%d)\n", i+1, cmd.Command, cmd.Count)
 		}
 	}
 	return ux.ExitSuccess
@@ -319,13 +316,13 @@ func runAuditExport(args []string, stdout, stderr io.Writer) int {
 
 	engine, err := audit.DefaultQueryEngine()
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: %v\n", err)
 		return ux.ExitError
 	}
 
 	sinceTime, err := parseSinceTime(*sinceStr)
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: %v\n", err)
 		return ux.ExitUsage
 	}
 
@@ -335,7 +332,7 @@ func runAuditExport(args []string, stdout, stderr io.Writer) int {
 		Since:      sinceTime,
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: failed to query records: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: failed to query records: %v\n", err)
 		return ux.ExitError
 	}
 
@@ -343,21 +340,21 @@ func runAuditExport(args []string, stdout, stderr io.Writer) int {
 	if *output != "" {
 		f, err := os.Create(*output)
 		if err != nil {
-			fmt.Fprintf(stderr, "airlock audit: failed to create output file %s: %v\n", *output, err)
+			_, _ = fmt.Fprintf(stderr, "airlock audit: failed to create output file %s: %v\n", *output, err)
 			return ux.ExitError
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		outWriter = f
 	}
 
 	exportFmt := audit.ExportFormat(strings.ToLower(*format))
 	if err := engine.Export(records, exportFmt, outWriter); err != nil {
-		fmt.Fprintf(stderr, "airlock audit: export failed: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: export failed: %v\n", err)
 		return ux.ExitError
 	}
 
 	if *output != "" {
-		fmt.Fprintf(stdout, "Exported %d audit records to %s (%s)\n", len(records), *output, exportFmt)
+		_, _ = fmt.Fprintf(stdout, "Exported %d audit records to %s (%s)\n", len(records), *output, exportFmt)
 	}
 	return ux.ExitSuccess
 }
@@ -406,13 +403,13 @@ func runAuditPrune(args []string, stdout, stderr io.Writer) int {
 
 	engine, err := audit.DefaultQueryEngine()
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: %v\n", err)
 		return ux.ExitError
 	}
 
 	res, err := engine.Prune(dur, *dryRun)
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock audit: prune failed: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock audit: prune failed: %v\n", err)
 		return ux.ExitError
 	}
 
@@ -431,7 +428,7 @@ func runAuditPrune(args []string, stdout, stderr io.Writer) int {
 	if res.DryRun {
 		verb = "Would prune"
 	}
-	fmt.Fprintf(stdout, "Airlock Audit Prune (%s): %s %d record(s) older than %s (%d kept)\n",
+	_, _ = fmt.Fprintf(stdout, "Airlock Audit Prune (%s): %s %d record(s) older than %s (%d kept)\n",
 		res.LogPath, verb, res.Removed, *olderThanStr, res.Kept)
 	return ux.ExitSuccess
 }

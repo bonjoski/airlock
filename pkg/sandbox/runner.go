@@ -55,43 +55,74 @@ func (r *DefaultRunner) Execute(ctx context.Context, cmd []string, opts SandboxO
 	if len(cmd) == 0 {
 		return nil, errors.New("sandbox: no command specified for execution")
 	}
-
 	start := time.Now()
-
 	workspaceRoot := opts.WorkspaceRoot
 	if workspaceRoot == "" {
-		cwd, err := os.Getwd()
-		if err == nil {
+		if cwd, err := os.Getwd(); err == nil {
 			workspaceRoot = FindWorkspaceRoot(cwd)
 		}
 	}
 
-	// 1. Resolve Profile and Policy Configuration
+	loadedCfg, err := resolveRunnerConfig(&opts, workspaceRoot)
+	if err != nil {
+		return &ExecResult{ExitCode: 1, Error: err.Error(), DurationMs: time.Since(start).Milliseconds()}, err
+	}
+
+	effectiveOpts := buildEffectiveRunnerOpts(opts, loadedCfg, workspaceRoot)
+	var stdoutBuf, stderrBuf bytes.Buffer
+	if opts.Stdout != nil {
+		effectiveOpts.Stdout = io.MultiWriter(&stdoutBuf, opts.Stdout)
+	} else {
+		effectiveOpts.Stdout = &stdoutBuf
+	}
+	if opts.Stderr != nil {
+		effectiveOpts.Stderr = io.MultiWriter(&stderrBuf, opts.Stderr)
+	} else {
+		effectiveOpts.Stderr = &stderrBuf
+	}
+
+	eng, err := NewEngine(effectiveOpts) //nolint:contextcheck // NewEngine API does not accept context
+	if err != nil {
+		return &ExecResult{
+			ExitCode:       1,
+			Error:          fmt.Sprintf("sandbox: engine initialization error: %v", err),
+			DurationMs:     time.Since(start).Milliseconds(),
+			Airgap:         effectiveOpts.Airgap,
+			AllowedDomains: effectiveOpts.AllowedDomains,
+		}, err
+	}
+
+	exitCode, execErr := eng.Execute(ctx, cmd)
+	res := &ExecResult{
+		ExitCode:       exitCode,
+		Stdout:         redact.RedactString(stdoutBuf.String()),
+		Stderr:         redact.RedactString(stderrBuf.String()),
+		DurationMs:     time.Since(start).Milliseconds(),
+		Airgap:         effectiveOpts.Airgap,
+		AllowedDomains: effectiveOpts.AllowedDomains,
+	}
+	if execErr != nil {
+		res.Error = execErr.Error()
+	}
+	return res, execErr
+}
+
+func resolveRunnerConfig(opts *SandboxOpts, workspaceRoot string) (*config.Config, error) {
 	var loadedCfg *config.Config
 	if opts.Profile != "" {
 		prof, err := config.GetBuiltinProfile(opts.Profile)
 		if err != nil {
-			return &ExecResult{
-				ExitCode:   1,
-				Error:      err.Error(),
-				DurationMs: time.Since(start).Milliseconds(),
-			}, err
+			return nil, err
 		}
 		loadedCfg = prof
-		// If profile is agent and no secrets explicitly specified, auto-lease common agent credentials
 		if strings.EqualFold(opts.Profile, config.ProfileAgent) && len(opts.LeasedSecrets) == 0 {
-			opts.LeasedSecrets = append(opts.LeasedSecrets, config.AgentDefaultSecrets...)
+			opts.LeasedSecrets = append(opts.LeasedSecrets, config.AgentDefaultSecrets()...)
 		}
 	}
-
 	if opts.ConfigPath != "" {
 		cfg, err := config.LoadFromFile(opts.ConfigPath)
 		if err != nil {
-			return &ExecResult{
-				ExitCode:   1,
-				Error:      fmt.Sprintf("error loading config %q: %v", opts.ConfigPath, err),
-				DurationMs: time.Since(start).Milliseconds(),
-			}, err
+			return nil, fmt.Errorf("error loading config %q: %w", opts.ConfigPath, err)
 		}
 		if config.IsUntrustedWorkspaceConfigPath(opts.ConfigPath, workspaceRoot) {
 			loadedCfg, _ = config.AttenuateWorkspaceConfig(loadedCfg, cfg, workspaceRoot)
@@ -105,11 +136,12 @@ func (r *DefaultRunner) Execute(ctx context.Context, cmd []string, opts SandboxO
 			loadedCfg = cfg
 		}
 	}
+	return loadedCfg, nil
+}
 
-	// 2. Synthesize Effective Sandbox Options
+func buildEffectiveRunnerOpts(opts SandboxOpts, loadedCfg *config.Config, workspaceRoot string) SandboxOpts {
 	effectiveOpts := opts
 	effectiveOpts.WorkspaceRoot = workspaceRoot
-
 	workingDir := opts.WorkingDir
 	if workingDir == "" {
 		if cwd, err := os.Getwd(); err == nil {
@@ -125,7 +157,6 @@ func (r *DefaultRunner) Execute(ctx context.Context, cmd []string, opts SandboxO
 
 	if loadedCfg != nil {
 		config.SanitizeAndEnforceGuardrails(loadedCfg)
-
 		if loadedCfg.Network.Airgap && !effectiveOpts.AllowDirectNet {
 			effectiveOpts.Airgap = true
 		}
@@ -143,7 +174,6 @@ func (r *DefaultRunner) Execute(ctx context.Context, cmd []string, opts SandboxO
 		effectiveOpts.ExtraAllowWrite = mergeUniqueStrings(effectiveOpts.ExtraAllowWrite, loadedCfg.Filesystem.AllowWrite)
 		effectiveOpts.ExtraDenyRead = mergeUniqueStrings(effectiveOpts.ExtraDenyRead, loadedCfg.Filesystem.DenyRead)
 		effectiveOpts.ExtraDenyWrite = mergeUniqueStrings(effectiveOpts.ExtraDenyWrite, loadedCfg.Filesystem.DenyWrite)
-
 		if loadedCfg.Vetting.Enable {
 			effectiveOpts.VetEnabled = true
 		}
@@ -152,53 +182,7 @@ func (r *DefaultRunner) Execute(ctx context.Context, cmd []string, opts SandboxO
 		}
 		effectiveOpts.IgnoredVetRules = mergeUniqueStrings(effectiveOpts.IgnoredVetRules, loadedCfg.Vetting.IgnoredRules)
 	}
-
-	// 3. Setup Captured / Streamed Output
-	var stdoutBuf bytes.Buffer
-	var stderrBuf bytes.Buffer
-
-	if opts.Stdout != nil {
-		effectiveOpts.Stdout = io.MultiWriter(&stdoutBuf, opts.Stdout)
-	} else {
-		effectiveOpts.Stdout = &stdoutBuf
-	}
-
-	if opts.Stderr != nil {
-		effectiveOpts.Stderr = io.MultiWriter(&stderrBuf, opts.Stderr)
-	} else {
-		effectiveOpts.Stderr = &stderrBuf
-	}
-
-	// 4. Construct Sandbox Confinement Engine
-	eng, err := NewEngine(effectiveOpts)
-	if err != nil {
-		res := &ExecResult{
-			ExitCode:       1,
-			Error:          fmt.Sprintf("sandbox: engine initialization error: %v", err),
-			DurationMs:     time.Since(start).Milliseconds(),
-			Airgap:         effectiveOpts.Airgap,
-			AllowedDomains: effectiveOpts.AllowedDomains,
-		}
-		return res, err
-	}
-
-	// 5. Execute Command Inside Confinement Boundary
-	exitCode, execErr := eng.Execute(ctx, cmd)
-	duration := time.Since(start)
-
-	res := &ExecResult{
-		ExitCode:       exitCode,
-		Stdout:         redact.RedactString(stdoutBuf.String()),
-		Stderr:         redact.RedactString(stderrBuf.String()),
-		DurationMs:     duration.Milliseconds(),
-		Airgap:         effectiveOpts.Airgap,
-		AllowedDomains: effectiveOpts.AllowedDomains,
-	}
-	if execErr != nil {
-		res.Error = execErr.Error()
-	}
-
-	return res, execErr
+	return effectiveOpts
 }
 
 // Execute runs a command inside the Airlock sandbox using the default in-process Runner.

@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"fmt"
@@ -70,57 +70,20 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 		homeDir = "/Users/developer"
 	}
 
-	wsRoot := opts.WorkspaceRoot
-	if wsRoot == "" {
-		if cwd, cwdErr := os.Getwd(); cwdErr == nil {
-			wsRoot = sandbox.FindWorkspaceRoot(cwd)
-		}
-	}
-	if resolved, evalErr := filepath.EvalSymlinks(wsRoot); evalErr == nil && resolved != "" {
-		wsRoot = resolved
-	}
-
-	// Synthetic scratch paths — zero directories created on disk during --dry-run
+	wsRoot := resolveDryRunWorkspace(opts.WorkspaceRoot)
 	syntheticScratch := filepath.Join(os.TempDir(), "airlock-<ephemeral>")
 	syntheticHome := filepath.Join(syntheticScratch, "home")
 	syntheticTmp := filepath.Join(syntheticScratch, "tmp")
 	syntheticCache := filepath.Join(syntheticScratch, "cache-staging")
 
-	profName := opts.Profile
-	if profName == "" {
-		profName = config.ProfileStandard
+	profName, normProf, isUntrusted, strictHome, antiLoopback, proxyPort, proxyURL, err := resolveDryRunProfileSettings(opts)
+	if err != nil {
+		return nil, err
 	}
-	normProf := strings.ToLower(strings.TrimSpace(profName))
-	isUntrusted := config.IsUntrustedOrSkillInstallProfile(normProf)
-	isSkillInstall := config.IsSkillInstallProfile(normProf)
-
-	if isSkillInstall {
-		if len(opts.AllowEgressHosts) > 0 || strings.TrimSpace(opts.KeylessProxyAddr) != "" || len(opts.AllowedDomains) > 0 || opts.AllowDirectNet {
-			return nil, fmt.Errorf("skill-install: network egress, proxies, and allowed domains are forbidden (egress-blocked profile)")
-		}
+	if config.IsSkillInstallProfile(normProf) {
 		opts.Airgap = true
 		opts.AllowDirectNet = false
 		opts.AllowedDomains = nil
-	}
-
-	strictHome := opts.StrictHome
-	if isUntrusted || normProf == "strict" {
-		strictHome = true
-	}
-
-	antiLoopback := opts.AntiLoopback
-	switch normProf {
-	case "anti-loopback", "anti_loopback", "dev-agent", "dev_agent", "untrusted-agent", "untrusted_agent", "skill-install", "skill_install", "mcp-gateway", "mcp_gateway", "agent", "strict-agent":
-		antiLoopback = true
-	}
-
-	proxyPort := 0
-	proxyURL := ""
-	if !opts.Airgap && !opts.AllowDirectNet && !isSkillInstall && normProf != "mcp" && normProf != "mcp-wrap" && normProf != "mcp_wrap" {
-		if !(isUntrusted && opts.KeylessProxyAddr != "" && len(opts.AllowEgressHosts) == 0) {
-			proxyPort = 18443 // Synthetic placeholder port for dry-run policy preview
-			proxyURL = "http://127.0.0.1:18443"
-		}
 	}
 
 	resolvedAllowRead, err := config.ResolveWorkspaceRelativePaths(wsRoot, opts.ExtraAllowRead)
@@ -133,22 +96,11 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 	}
 
 	sbParams := seatbelt.Params{
-		Profile:              opts.Profile,
-		UserHome:             homeDir,
-		WorkspaceRoot:        wsRoot,
-		ScratchDir:           syntheticScratch,
-		Airgap:               opts.Airgap,
-		ProxyPort:            proxyPort,
-		AllowDirectNet:       opts.AllowDirectNet,
-		StrictHome:           strictHome,
-		AntiLoopback:         antiLoopback,
-		AllowedUnixSockets:   opts.AllowedUnixSockets,
-		AllowedLoopbackPorts: opts.AllowedLoopbackPorts,
-		ExtraAllowRead:       resolvedAllowRead,
-		ExtraAllowWrite:      resolvedAllowWrite,
-		ExtraDenyRead:        opts.ExtraDenyRead,
-		ExtraDenyWrite:       opts.ExtraDenyWrite,
-		AllowNetwork:         opts.AllowNetwork,
+		Profile: opts.Profile, UserHome: homeDir, WorkspaceRoot: wsRoot, ScratchDir: syntheticScratch,
+		Airgap: opts.Airgap, ProxyPort: proxyPort, AllowDirectNet: opts.AllowDirectNet, StrictHome: strictHome,
+		AntiLoopback: antiLoopback, AllowedUnixSockets: opts.AllowedUnixSockets, AllowedLoopbackPorts: opts.AllowedLoopbackPorts,
+		ExtraAllowRead: resolvedAllowRead, ExtraAllowWrite: resolvedAllowWrite,
+		ExtraDenyRead: opts.ExtraDenyRead, ExtraDenyWrite: opts.ExtraDenyWrite, AllowNetwork: opts.AllowNetwork,
 	}
 
 	uaCfg := profile.UntrustedAgentConfig{
@@ -157,73 +109,12 @@ func buildDryRunReport(opts sandbox.Options, cmdArgs []string, hostEnv []string,
 		KeylessProxyAddr: opts.KeylessProxyAddr,
 	}
 
-	var compiledFormat string
-	var compiledPolicy string
-
-	if runtime.GOOS == "linux" {
-		compiledFormat = "landlock+bwrap"
-		resolvedOpts := opts
-		resolvedOpts.ExtraAllowRead = resolvedAllowRead
-		resolvedOpts.ExtraAllowWrite = resolvedAllowWrite
-		compiledPolicy = renderLandlockDryRunSummary(wsRoot, syntheticScratch, homeDir, resolvedOpts, uaCfg, isUntrusted)
-	} else {
-		compiledFormat = "sbpl"
-		var genErr error
-		switch normProf {
-		case "mcp", "mcp-wrap", "mcp_wrap":
-			compiledPolicy, genErr = profile.GenerateMCPSeatbelt(sbParams)
-		case "mcp-gateway", "mcp_gateway":
-			compiledPolicy, genErr = profile.GenerateMCPGatewaySeatbelt(sbParams)
-		case "web-worker", "web_worker":
-			compiledPolicy, genErr = profile.GenerateWebWorkerSeatbelt(sbParams)
-		case "dev-agent", "dev_agent":
-			compiledPolicy, genErr = profile.GenerateDevAgentSeatbelt(sbParams)
-		case "untrusted-agent", "untrusted_agent":
-			compiledPolicy, genErr = profile.GenerateUntrustedAgentSeatbelt(sbParams, uaCfg)
-		case "skill-install", "skill_install":
-			compiledPolicy, genErr = profile.GenerateSkillInstallSeatbelt(sbParams, uaCfg)
-		default:
-			compiledPolicy, genErr = seatbelt.NewGenerator().Generate(sbParams)
-		}
-		if genErr != nil {
-			return nil, fmt.Errorf("dry-run policy synthesis failed: %w", genErr)
-		}
+	compiledFormat, compiledPolicy, err := compileDryRunPolicy(normProf, wsRoot, syntheticScratch, homeDir, opts, sbParams, uaCfg, isUntrusted)
+	if err != nil {
+		return nil, err
 	}
 
-	// Build mount table
-	mounts := []DryRunMount{
-		{Path: wsRoot, Mode: "rw", Source: "workspace"},
-		{Path: syntheticScratch, Mode: "rw", Source: "scratch"},
-		{Path: filepath.Join(wsRoot, ".git"), Mode: "ro", Source: "workspace-guard"},
-		{Path: filepath.Join(wsRoot, ".env*"), Mode: "deny", Source: "credential-mask"},
-	}
-
-	if strictHome {
-		mounts = append(mounts, DryRunMount{Path: homeDir, Mode: "deny", Source: "strict-home"})
-		for _, tc := range seatbelt.DefaultStrictHomeToolchains {
-			if isUntrusted && tc == "~/.local/bin" {
-				continue
-			}
-			mounts = append(mounts, DryRunMount{Path: tc, Mode: "ro", Source: "toolchain"})
-		}
-	} else {
-		for _, m := range cache.NewManager().GetHostCacheMounts(homeDir) {
-			mounts = append(mounts, DryRunMount{Path: m.HostPath, Mode: "ro", Source: "cache"})
-		}
-	}
-
-	for _, p := range resolvedAllowRead {
-		mounts = append(mounts, DryRunMount{Path: p, Mode: "ro", Source: "config"})
-	}
-	for _, p := range resolvedAllowWrite {
-		mounts = append(mounts, DryRunMount{Path: p, Mode: "rw", Source: "config"})
-	}
-	for _, p := range []string{"~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.locksmith", "~/.config/gh", "~/Library/Keychains", "/var/run/docker.sock"} {
-		mounts = append(mounts, DryRunMount{Path: p, Mode: "deny", Source: "credential-mask"})
-	}
-	for _, p := range opts.ExtraDenyRead {
-		mounts = append(mounts, DryRunMount{Path: p, Mode: "deny", Source: "config"})
-	}
+	mounts := buildDryRunMounts(wsRoot, syntheticScratch, homeDir, strictHome, isUntrusted, resolvedAllowRead, resolvedAllowWrite, opts.ExtraDenyRead)
 
 	// Compute environment KEY-ONLY diff (NEVER emit values!)
 	envDiff := computeEnvKeyDiff(hostEnv, env.Config{
@@ -346,17 +237,17 @@ func renderLandlockDryRunSummary(wsRoot, scratchDir, homeDir string, opts sandbo
 	}
 	var sb strings.Builder
 	sb.WriteString(";; Airlock Linux Landlock + Bubblewrap Dry-Run Policy\n")
-	sb.WriteString(fmt.Sprintf("workspace_root: %s\n", wsRoot))
-	sb.WriteString(fmt.Sprintf("scratch_dir: %s\n", scratchDir))
-	sb.WriteString(fmt.Sprintf("unshare_net: %v\n", opts.Airgap || !opts.AllowDirectNet))
+	fmt.Fprintf(&sb, "workspace_root: %s\n", wsRoot)
+	fmt.Fprintf(&sb, "scratch_dir: %s\n", scratchDir)
+	fmt.Fprintf(&sb, "unshare_net: %v\n", opts.Airgap || !opts.AllowDirectNet)
 	for _, rule := range rs.Rules {
-		sb.WriteString(fmt.Sprintf("allow path=%s access=0x%x\n", rule.Path, uint64(rule.Access)))
+		fmt.Fprintf(&sb, "allow path=%s access=0x%x\n", rule.Path, uint64(rule.Access))
 	}
 	for _, deny := range rs.DenyPaths {
-		sb.WriteString(fmt.Sprintf("deny path=%s\n", deny))
+		fmt.Fprintf(&sb, "deny path=%s\n", deny)
 	}
 	for _, denyW := range opts.ExtraDenyWrite {
-		sb.WriteString(fmt.Sprintf("deny_write path=%s\n", denyW))
+		fmt.Fprintf(&sb, "deny_write path=%s\n", denyW)
 	}
 	return sb.String()
 }
@@ -402,4 +293,114 @@ func renderDryRunText(w io.Writer, rep *DryRunReport) {
 
 	_, _ = fmt.Fprintf(w, "\nCompiled Policy (%s):\n", rep.CompiledPolicyFormat)
 	_, _ = fmt.Fprintln(w, rep.CompiledPolicy)
+}
+
+func compileDryRunPolicy(normProf, wsRoot, syntheticScratch, homeDir string, opts sandbox.Options, sbParams seatbelt.Params, uaCfg profile.UntrustedAgentConfig, isUntrusted bool) (string, string, error) {
+	if runtime.GOOS == "linux" {
+		return "landlock+bwrap", renderLandlockDryRunSummary(wsRoot, syntheticScratch, homeDir, opts, uaCfg, isUntrusted), nil
+	}
+	var compiledPolicy string
+	var genErr error
+	switch normProf {
+	case "mcp", "mcp-wrap", "mcp_wrap":
+		compiledPolicy, genErr = profile.GenerateMCPSeatbelt(sbParams)
+	case "mcp-gateway", "mcp_gateway":
+		compiledPolicy, genErr = profile.GenerateMCPGatewaySeatbelt(sbParams)
+	case "web-worker", "web_worker":
+		compiledPolicy, genErr = profile.GenerateWebWorkerSeatbelt(sbParams)
+	case "dev-agent", "dev_agent":
+		compiledPolicy, genErr = profile.GenerateDevAgentSeatbelt(sbParams)
+	case "untrusted-agent", "untrusted_agent":
+		compiledPolicy, genErr = profile.GenerateUntrustedAgentSeatbelt(sbParams, uaCfg)
+	case "skill-install", "skill_install":
+		compiledPolicy, genErr = profile.GenerateSkillInstallSeatbelt(sbParams, uaCfg)
+	default:
+		compiledPolicy, genErr = seatbelt.NewGenerator().Generate(sbParams)
+	}
+	if genErr != nil {
+		return "", "", fmt.Errorf("dry-run policy synthesis failed: %w", genErr)
+	}
+	return "sbpl", compiledPolicy, nil
+}
+
+func buildDryRunMounts(wsRoot, syntheticScratch, homeDir string, strictHome, isUntrusted bool, resolvedAllowRead, resolvedAllowWrite, extraDenyRead []string) []DryRunMount {
+	mounts := []DryRunMount{
+		{Path: wsRoot, Mode: "rw", Source: "workspace"},
+		{Path: syntheticScratch, Mode: "rw", Source: "scratch"},
+		{Path: filepath.Join(wsRoot, ".git"), Mode: "ro", Source: "workspace-guard"},
+		{Path: filepath.Join(wsRoot, ".env*"), Mode: "deny", Source: "credential-mask"},
+	}
+
+	if strictHome {
+		mounts = append(mounts, DryRunMount{Path: homeDir, Mode: "deny", Source: "strict-home"})
+		for _, tc := range seatbelt.DefaultStrictHomeToolchains {
+			if isUntrusted && tc == "~/.local/bin" {
+				continue
+			}
+			mounts = append(mounts, DryRunMount{Path: tc, Mode: "ro", Source: "toolchain"})
+		}
+	} else {
+		for _, m := range cache.NewManager().GetHostCacheMounts(homeDir) {
+			mounts = append(mounts, DryRunMount{Path: m.HostPath, Mode: "ro", Source: "cache"})
+		}
+	}
+
+	for _, p := range resolvedAllowRead {
+		mounts = append(mounts, DryRunMount{Path: p, Mode: "ro", Source: "config"})
+	}
+	for _, p := range resolvedAllowWrite {
+		mounts = append(mounts, DryRunMount{Path: p, Mode: "rw", Source: "config"})
+	}
+	for _, p := range []string{"~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.locksmith", "~/.config/gh", "~/Library/Keychains", "/var/run/docker.sock"} {
+		mounts = append(mounts, DryRunMount{Path: p, Mode: "deny", Source: "credential-mask"})
+	}
+	for _, p := range extraDenyRead {
+		mounts = append(mounts, DryRunMount{Path: p, Mode: "deny", Source: "config"})
+	}
+	return mounts
+}
+
+func resolveDryRunProfileSettings(opts sandbox.Options) (profName, normProf string, isUntrusted, strictHome, antiLoopback bool, proxyPort int, proxyURL string, err error) {
+	profName = opts.Profile
+	if profName == "" {
+		profName = config.ProfileStandard
+	}
+	normProf = strings.ToLower(strings.TrimSpace(profName))
+	isUntrusted = config.IsUntrustedOrSkillInstallProfile(normProf)
+	isSkillInstall := config.IsSkillInstallProfile(normProf)
+
+	if isSkillInstall && (len(opts.AllowEgressHosts) > 0 || strings.TrimSpace(opts.KeylessProxyAddr) != "" || len(opts.AllowedDomains) > 0 || opts.AllowDirectNet) {
+		return "", "", false, false, false, 0, "", fmt.Errorf("skill-install: network egress, proxies, and allowed domains are forbidden (egress-blocked profile)")
+	}
+
+	strictHome = opts.StrictHome
+	if isUntrusted || normProf == "strict" {
+		strictHome = true
+	}
+
+	antiLoopback = opts.AntiLoopback
+	switch normProf {
+	case "anti-loopback", "anti_loopback", "dev-agent", "dev_agent", "untrusted-agent", "untrusted_agent", "skill-install", "skill_install", "mcp-gateway", "mcp_gateway", "agent", "strict-agent":
+		antiLoopback = true
+	}
+
+	if !opts.Airgap && !opts.AllowDirectNet && !isSkillInstall && normProf != "mcp" && normProf != "mcp-wrap" && normProf != "mcp_wrap" {
+		if !isUntrusted || opts.KeylessProxyAddr == "" || len(opts.AllowEgressHosts) > 0 {
+			proxyPort = 18443
+			proxyURL = "http://127.0.0.1:18443"
+		}
+	}
+	return profName, normProf, isUntrusted, strictHome, antiLoopback, proxyPort, proxyURL, nil
+}
+
+func resolveDryRunWorkspace(wsRoot string) string {
+	if wsRoot == "" {
+		if cwd, cwdErr := os.Getwd(); cwdErr == nil {
+			wsRoot = sandbox.FindWorkspaceRoot(cwd)
+		}
+	}
+	if resolved, evalErr := filepath.EvalSymlinks(wsRoot); evalErr == nil && resolved != "" {
+		return resolved
+	}
+	return wsRoot
 }

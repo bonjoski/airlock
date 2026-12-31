@@ -337,3 +337,76 @@ func TestGetBuiltinProfile_SkillInstall(t *testing.T) {
 		}
 	}
 }
+
+func TestMergeProfiles_PreservesLoopbackAndRejectsIgnoredRulesOverlay(t *testing.T) {
+	base := &Config{
+		Mode: ModeStrict,
+		Interactive: InteractiveConfig{
+			PromptOnUnknownDomain: false,
+			PromptTimeoutSec:      5,
+		},
+	}
+	overlay := &Config{
+		Network: NetworkConfig{
+			AntiLoopback:         true,
+			AllowedUnixSockets:   []string{"/tmp/custom.sock"},
+			AllowedLoopbackPorts: []int{8443},
+		},
+		Vetting: VettingConfig{
+			IgnoredRules: []string{"ARGUS-HOOK-01"},
+		},
+		Interactive: InteractiveConfig{
+			PromptOnUnknownDomain: true,
+			PromptTimeoutSec:      99,
+		},
+	}
+
+	merged := MergeProfiles(base, overlay)
+	if !merged.Network.AntiLoopback {
+		t.Fatal("expected MergeProfiles to merge Network.AntiLoopback")
+	}
+	if len(merged.Network.AllowedUnixSockets) != 1 || merged.Network.AllowedUnixSockets[0] != "/tmp/custom.sock" {
+		t.Fatalf("expected AllowedUnixSockets to merge, got %v", merged.Network.AllowedUnixSockets)
+	}
+	if len(merged.Network.AllowedLoopbackPorts) != 1 || merged.Network.AllowedLoopbackPorts[0] != 8443 {
+		t.Fatalf("expected AllowedLoopbackPorts to merge, got %v", merged.Network.AllowedLoopbackPorts)
+	}
+	if len(merged.Vetting.IgnoredRules) != 0 {
+		t.Fatalf("expected MergeProfiles NOT to merge Vetting.IgnoredRules, got %v", merged.Vetting.IgnoredRules)
+	}
+	if merged.Interactive.PromptOnUnknownDomain || merged.Interactive.PromptTimeoutSec != 5 {
+		t.Fatalf("expected MergeProfiles NOT to overwrite Interactive settings, got %+v", merged.Interactive)
+	}
+}
+
+func TestProfileAccessorsReturnClones(t *testing.T) {
+	accessors := []struct {
+		name string
+		fn   func() []string
+	}{
+		{"StandardDefaultAllowDomains", StandardDefaultAllowDomains},
+		{"AgentDefaultAllowDomains", AgentDefaultAllowDomains},
+		{"InfoStealerDefaultDenyPaths", InfoStealerDefaultDenyPaths},
+		{"AgentDefaultDenyPaths", AgentDefaultDenyPaths},
+		{"AgentDefaultSecrets", AgentDefaultSecrets},
+		{"DevAgentDefaultDenyPaths", DevAgentDefaultDenyPaths},
+		{"DevAgentDefaultSecrets", DevAgentDefaultSecrets},
+		{"UntrustedAgentDefaultDenyPaths", UntrustedAgentDefaultDenyPaths},
+		{"MCPGatewayDefaultDenyPaths", MCPGatewayDefaultDenyPaths},
+		{"WebWorkerDefaultShellDenials", WebWorkerDefaultShellDenials},
+	}
+
+	for _, tc := range accessors {
+		first := tc.fn()
+		if len(first) == 0 {
+			t.Fatalf("%s returned empty slice", tc.name)
+		}
+		orig0 := first[0]
+		first[0] = "MUTATED_SENTINEL"
+
+		second := tc.fn()
+		if second[0] != orig0 {
+			t.Fatalf("%s returned shared mutable slice: got %q, want %q", tc.name, second[0], orig0)
+		}
+	}
+}

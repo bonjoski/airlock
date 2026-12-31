@@ -183,12 +183,14 @@ func (f *BPFFilter) CompileInstructions(arch string) ([]SockFilter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("seccomp: failed to get syscall config: %w", err)
 	}
+	blocked := f.collectBlockedSyscalls(cfg)
+	return assembleBPFProgram(cfg, blocked, f.ioUringPolicy)
+}
 
+func (f *BPFFilter) collectBlockedSyscalls(cfg SyscallConfig) []uint32 {
 	blocked := make([]uint32, 0, len(cfg.Blocked)+len(f.extraBlocked))
 	seen := make(map[uint32]bool)
 	for _, nr := range cfg.Blocked {
-		// Under IoUringPolicyRestricted, io_uring_enter (426) and io_uring_register (427)
-		// are not in the raw deny list (register is deeply inspected below).
 		if f.ioUringPolicy == IoUringPolicyRestricted && (nr == SyscallIoUringEnter || nr == SyscallIoUringRegister) {
 			continue
 		}
@@ -203,142 +205,93 @@ func (f *BPFFilter) CompileInstructions(arch string) ([]SockFilter, error) {
 			seen[nr] = true
 		}
 	}
+	return blocked
+}
 
-	numBlocked := len(blocked)
+func assembleBPFProgram(cfg SyscallConfig, blocked []uint32, ioUringPolicy IoUringPolicy) ([]SockFilter, error) {
 	baseBlockedIdx := 4
 	if cfg.AuditArch == AUDIT_ARCH_X86_64 {
-		// Reserve 2 instructions to reject x32 ABI syscalls (nr >= 0x40000000)
 		baseBlockedIdx = 6
 	}
 
-	// Calculate instruction layout based on policy
-	var (
-		idxIoctlCheck        int
-		idxIoUringRegCheck   int
-		idxAllowNormal       int
-		idxLoadIoctlCmd      int
-		idxCheckTiocsti      int
-		idxAllowSafeIoctl    int
-		idxLoadRegisterCmd   int
-		idxCheckPersonality  int
-		idxAllowSafeRegister int
-		idxDeny              int
-		totalInsts           int
-	)
-
-	if f.ioUringPolicy == IoUringPolicyRestricted {
-		idxIoctlCheck = baseBlockedIdx + numBlocked
-		idxIoUringRegCheck = idxIoctlCheck + 1
-		idxAllowNormal = idxIoUringRegCheck + 1
-		idxLoadIoctlCmd = idxAllowNormal + 1
-		idxCheckTiocsti = idxLoadIoctlCmd + 1
-		idxAllowSafeIoctl = idxCheckTiocsti + 1
-		idxLoadRegisterCmd = idxAllowSafeIoctl + 1
-		idxCheckPersonality = idxLoadRegisterCmd + 1
-		idxAllowSafeRegister = idxCheckPersonality + 1
-		idxDeny = idxAllowSafeRegister + 1
-		totalInsts = idxDeny + 1
-	} else {
-		idxIoctlCheck = baseBlockedIdx + numBlocked
-		idxAllowNormal = idxIoctlCheck + 1
-		idxLoadIoctlCmd = idxAllowNormal + 1
-		idxCheckTiocsti = idxLoadIoctlCmd + 1
-		idxAllowSafeIoctl = idxCheckTiocsti + 1
-		idxDeny = idxAllowSafeIoctl + 1
-		totalInsts = idxDeny + 1
+	idxIoctlCheck := baseBlockedIdx + len(blocked)
+	idxAllowNormal := idxIoctlCheck + 1
+	if ioUringPolicy == IoUringPolicyRestricted {
+		idxAllowNormal = idxIoctlCheck + 2
+	}
+	idxLoadIoctlCmd := idxAllowNormal + 1
+	idxCheckTiocsti := idxLoadIoctlCmd + 1
+	idxAllowSafeIoctl := idxCheckTiocsti + 1
+	idxLoadRegisterCmd := idxAllowSafeIoctl + 1
+	idxCheckPersonality := idxLoadRegisterCmd + 1
+	idxDeny := idxAllowSafeIoctl + 1
+	if ioUringPolicy == IoUringPolicyRestricted {
+		idxDeny = idxCheckPersonality + 2
 	}
 
-	instructions := make([]SockFilter, 0, totalInsts)
-
-	// 1. Verify architecture
+	instructions := make([]SockFilter, 0, idxDeny+1)
 	instructions = append(instructions,
 		Stmt(BPF_LD|BPF_W|BPF_ABS, SeccompDataArchOffset),
 		Jump(BPF_JMP|BPF_JEQ|BPF_K, cfg.AuditArch, 1, 0),
 		Stmt(BPF_RET|BPF_K, SECCOMP_RET_KILL_PROCESS),
-	)
-
-	// 2. Load syscall number
-	instructions = append(instructions,
 		Stmt(BPF_LD|BPF_W|BPF_ABS, SeccompDataNrOffset),
 	)
-
-	// 2b. Reject x32 ABI syscalls on x86_64 (AIR-06: nr >= 0x40000000)
 	if cfg.AuditArch == AUDIT_ARCH_X86_64 {
 		instructions = append(instructions,
 			Jump(BPF_JMP|BPF_JGE|BPF_K, X32_SYSCALL_BIT, 0, 1),
 			Stmt(BPF_RET|BPF_K, SECCOMP_RET_KILL_PROCESS),
 		)
 	}
-
-	// 3. Blocked syscalls check
 	for i, syscallNr := range blocked {
-		currIdx := baseBlockedIdx + i
-		jt := uint8(idxDeny - currIdx - 1)
-		instructions = append(instructions,
-			Jump(BPF_JMP|BPF_JEQ|BPF_K, syscallNr, jt, 0),
-		)
+		jt, err := bpfJumpOffset(baseBlockedIdx+i, idxDeny)
+		if err != nil {
+			return nil, err
+		}
+		instructions = append(instructions, Jump(BPF_JMP|BPF_JEQ|BPF_K, syscallNr, jt, 0))
 	}
-
-	// 4. Ioctl syscall check
-	jtIoctl := uint8(idxLoadIoctlCmd - idxIoctlCheck - 1)
-	instructions = append(instructions,
-		Jump(BPF_JMP|BPF_JEQ|BPF_K, cfg.IoctlNr, jtIoctl, 0),
-	)
-
-	// 4b. io_uring_register syscall check (only under IoUringPolicyRestricted)
-	if f.ioUringPolicy == IoUringPolicyRestricted {
-		jtIoUring := uint8(idxLoadRegisterCmd - idxIoUringRegCheck - 1)
-		instructions = append(instructions,
-			Jump(BPF_JMP|BPF_JEQ|BPF_K, SyscallIoUringRegister, jtIoUring, 0),
-		)
+	jtIoctl, err := bpfJumpOffset(idxIoctlCheck, idxLoadIoctlCmd)
+	if err != nil {
+		return nil, err
 	}
-
-	// 5. Default allow for normal syscalls
+	instructions = append(instructions, Jump(BPF_JMP|BPF_JEQ|BPF_K, cfg.IoctlNr, jtIoctl, 0))
+	if ioUringPolicy == IoUringPolicyRestricted {
+		idxIoUringRegCheck := idxIoctlCheck + 1
+		jtIoUring, jErr := bpfJumpOffset(idxIoUringRegCheck, idxLoadRegisterCmd)
+		if jErr != nil {
+			return nil, jErr
+		}
+		instructions = append(instructions, Jump(BPF_JMP|BPF_JEQ|BPF_K, SyscallIoUringRegister, jtIoUring, 0))
+	}
+	jtTiocsti, err := bpfJumpOffset(idxCheckTiocsti, idxDeny)
+	if err != nil {
+		return nil, err
+	}
 	instructions = append(instructions,
 		Stmt(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
-	)
-
-	// 6. Ioctl deep inspection: load lower 32-bits of args[1] (ioctl cmd)
-	instructions = append(instructions,
 		Stmt(BPF_LD|BPF_W|BPF_ABS, SeccompDataArgsOffset+8),
-	)
-
-	// 7. Check if ioctl cmd is TIOCSTI
-	jtTiocsti := uint8(idxDeny - idxCheckTiocsti - 1)
-	instructions = append(instructions,
 		Jump(BPF_JMP|BPF_JEQ|BPF_K, TIOCSTI, jtTiocsti, 0),
-	)
-
-	// 8. Safe ioctl allow
-	instructions = append(instructions,
 		Stmt(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
 	)
-
-	// 9. io_uring_register deep inspection (only under IoUringPolicyRestricted)
-	if f.ioUringPolicy == IoUringPolicyRestricted {
-		// Load lower 32-bits of args[1] (register opcode)
+	if ioUringPolicy == IoUringPolicyRestricted {
+		jtPers, jErr := bpfJumpOffset(idxCheckPersonality, idxDeny)
+		if jErr != nil {
+			return nil, jErr
+		}
 		instructions = append(instructions,
 			Stmt(BPF_LD|BPF_W|BPF_ABS, SeccompDataArgsOffset+8),
-		)
-
-		// Check if register opcode is IORING_REGISTER_PERSONALITY (9) -> deny
-		jtPersonality := uint8(idxDeny - idxCheckPersonality - 1)
-		instructions = append(instructions,
-			Jump(BPF_JMP|BPF_JEQ|BPF_K, IORING_REGISTER_PERSONALITY, jtPersonality, 0),
-		)
-
-		// Safe io_uring_register opcode allow
-		instructions = append(instructions,
+			Jump(BPF_JMP|BPF_JEQ|BPF_K, IORING_REGISTER_PERSONALITY, jtPers, 0),
 			Stmt(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
 		)
 	}
+	return append(instructions, Stmt(BPF_RET|BPF_K, SECCOMP_RET_ERRNO|EPERM)), nil
+}
 
-	// 10. Deny return
-	instructions = append(instructions,
-		Stmt(BPF_RET|BPF_K, SECCOMP_RET_ERRNO|EPERM),
-	)
-
-	return instructions, nil
+func bpfJumpOffset(fromIdx, toIdx int) (uint8, error) {
+	diff := toIdx - fromIdx - 1
+	if diff < 0 || diff > 255 {
+		return 0, fmt.Errorf("seccomp: BPF jump offset %d out of 8-bit range [0, 255] (from=%d, to=%d)", diff, fromIdx, toIdx)
+	}
+	return uint8(diff), nil
 }
 
 // Compile serializes the BPF instructions into raw little-endian binary bytes.

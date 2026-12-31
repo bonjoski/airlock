@@ -13,7 +13,7 @@ const MCPProfileName = "mcp"
 
 // MCPDefaultDenyPaths enumerates sensitive host directories and credential files
 // that are strictly denied read/write access under the hermetic MCP profile (single source of truth from pkg/config).
-var MCPDefaultDenyPaths = append([]string(nil), config.MCPGatewayDefaultDenyPaths...)
+var MCPDefaultDenyPaths = config.MCPGatewayDefaultDenyPaths()
 
 // GenerateMCPSeatbelt synthesizes the hardened macOS Seatbelt Scheme profile for MCP servers.
 func GenerateMCPSeatbelt(p seatbelt.Params) (string, error) {

@@ -1,9 +1,11 @@
-package main
+package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/bonjoski/airlock/pkg/ux"
@@ -132,5 +134,24 @@ func TestRunExec_PreservesWrappedDoubleDash(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	if rc := runExec([]string{"--profile", "--", "go", "list"}, &out, &errBuf); rc != ux.ExitUsage {
 		t.Errorf("runExec(--profile -- go list) rc=%d, want %d (stderr=%s)", rc, ux.ExitUsage, errBuf.String())
+	}
+}
+
+func TestRunPropagatesContextAndStdin(t *testing.T) {
+	// 1. Stdin propagation: `airlock policy validate --stdin` reads from the passed stdin reader.
+	var out, errBuf bytes.Buffer
+	rc := Run(context.Background(), []string{"policy", "validate", "--stdin"}, strings.NewReader(`{"protocol_version":"1.0","tool":"airlock","policy":{"profile_mode":"strict","max_startup_ms":15}}`), &out, &errBuf)
+	if rc != ux.ExitSuccess {
+		t.Fatalf("Run(policy validate --stdin) rc=%d, want %d (stderr=%s)", rc, ux.ExitSuccess, errBuf.String())
+	}
+
+	// 2. Context cancellation propagation: cancelled ctx causes `airlock mcp` serve loop to exit cleanly.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	out.Reset()
+	errBuf.Reset()
+	rc = Run(ctx, []string{"mcp"}, strings.NewReader(""), &out, &errBuf)
+	if rc != ux.ExitSuccess && rc != ux.ExitError {
+		t.Fatalf("Run(mcp with canceled ctx) unexpected rc=%d (stderr=%s)", rc, errBuf.String())
 	}
 }

@@ -16,7 +16,7 @@ const MCPGatewayProfileName = "mcp-gateway"
 
 // MCPGatewayDefaultDenyPaths enumerates sensitive host directories and credential files
 // that must be strictly masked from MCP gateway and registry workloads (CVE-2026-125926; single source of truth from pkg/config).
-var MCPGatewayDefaultDenyPaths = append([]string(nil), config.MCPGatewayDefaultDenyPaths...)
+var MCPGatewayDefaultDenyPaths = config.MCPGatewayDefaultDenyPaths()
 
 // GenerateMCPGatewaySeatbelt synthesizes a macOS Seatbelt profile for an MCP gateway,
 // enforcing strict isolation of host credentials and anti-loopback controls.

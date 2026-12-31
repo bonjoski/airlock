@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"context"
@@ -13,11 +13,7 @@ import (
 	"github.com/bonjoski/airlock/pkg/ux"
 )
 
-func handleDoctor(args []string) {
-	os.Exit(runDoctor(args, os.Stdout, os.Stderr))
-}
-
-func runDoctor(args []string, stdout, stderr io.Writer) int {
+func runDoctorWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("airlock doctor", flag.ContinueOnError)
 	jsonOutput := fs.Bool("json", false, "Output diagnostic report in JSON format")
 	aiOutput := fs.Bool("ai", false, "Analyze diagnostic findings with local sovereign AI advisor")
@@ -55,19 +51,19 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 	var fixReport *doctor.FixReport
 	if *fixMode {
 		var fixErr error
-		fixReport, fixErr = doctor.AutoFix(context.Background(), opts)
+		fixReport, fixErr = doctor.AutoFix(ctx, opts)
 		if fixErr != nil {
-			fmt.Fprintf(stderr, "airlock doctor: auto-remediation error: %v\n", fixErr)
+			_, _ = fmt.Fprintf(stderr, "airlock doctor: auto-remediation error: %v\n", fixErr)
 		}
 		if fixReport != nil && !effectiveJSON && !*quiet {
-			fmt.Fprint(stdout, fixReport.FormatTerminal(useColor))
-			fmt.Fprintln(stdout)
+			_, _ = fmt.Fprint(stdout, fixReport.FormatTerminal(useColor))
+			_, _ = fmt.Fprintln(stdout)
 		}
 	}
 
-	report, err := doctor.RunChecks(context.Background(), opts)
+	report, err := doctor.RunChecks(ctx, opts)
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock doctor: diagnostic execution failed: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock doctor: diagnostic execution failed: %v\n", err)
 		return ux.ExitError
 	}
 
@@ -82,21 +78,21 @@ func runDoctor(args []string, stdout, stderr io.Writer) int {
 			OnlyIssues: *onlyIssues,
 		})
 		if err != nil {
-			fmt.Fprintf(stderr, "airlock doctor: failed to serialize JSON report: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "airlock doctor: failed to serialize JSON report: %v\n", err)
 			return ux.ExitError
 		}
-		fmt.Fprintln(stdout, string(data))
+		_, _ = fmt.Fprintln(stdout, string(data))
 	} else if !*quiet {
-		fmt.Fprint(stdout, report.FormatTerminalWithOptions(useColor, *showWhy))
+		_, _ = fmt.Fprint(stdout, report.FormatTerminalWithOptions(useColor, *showWhy))
 	}
 
 	if *aiOutput && !*quiet {
-		advisory, err := report.GenerateAIAdvisory(context.Background())
+		advisory, err := report.GenerateAIAdvisory(ctx)
 		if err != nil {
-			fmt.Fprintf(stderr, "airlock doctor: AI advisory failed: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "airlock doctor: AI advisory failed: %v\n", err)
 		} else {
-			fmt.Fprintln(stdout, "\n[Local Redacted AI Advisory]")
-			fmt.Fprintln(stdout, advisory)
+			_, _ = fmt.Fprintln(stdout, "\n[Local Redacted AI Advisory]")
+			_, _ = fmt.Fprintln(stdout, advisory)
 		}
 	}
 

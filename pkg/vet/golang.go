@@ -57,17 +57,25 @@ func InspectGoWorkspace(workspaceRoot string) []Finding {
 	return findings
 }
 
+type goModReplacement struct {
+	original string
+	target   string
+	lineNum  int
+}
+
 func inspectGoMod(content, filePath, workspaceRoot string) []Finding {
 	var findings []Finding
-
-	type replacement struct {
-		original string
-		target   string
-		lineNum  int
+	replacements := parseGoModReplacements(content)
+	for _, rep := range replacements {
+		if f, ok := validateGoModReplacement(rep, filePath, workspaceRoot); ok {
+			findings = append(findings, f)
+		}
 	}
+	return findings
+}
 
-	var replacements []replacement
-
+func parseGoModReplacements(content string) []goModReplacement {
+	var replacements []goModReplacement
 	scanner := bufio.NewScanner(strings.NewReader(content))
 	lineNum := 0
 	inReplaceBlock := false
@@ -78,7 +86,6 @@ func inspectGoMod(content, filePath, workspaceRoot string) []Finding {
 		if strings.HasPrefix(line, "//") {
 			continue
 		}
-
 		if strings.HasPrefix(line, "replace (") {
 			inReplaceBlock = true
 			continue
@@ -89,7 +96,7 @@ func inspectGoMod(content, filePath, workspaceRoot string) []Finding {
 				continue
 			}
 			if matches := goModReplaceBlockLineRegex.FindStringSubmatch(line); len(matches) >= 3 {
-				replacements = append(replacements, replacement{
+				replacements = append(replacements, goModReplacement{
 					original: matches[1],
 					target:   matches[2],
 					lineNum:  lineNum,
@@ -97,97 +104,86 @@ func inspectGoMod(content, filePath, workspaceRoot string) []Finding {
 			}
 			continue
 		}
-
 		if matches := goModReplaceSingleRegex.FindStringSubmatch(line); len(matches) >= 3 {
-			replacements = append(replacements, replacement{
+			replacements = append(replacements, goModReplacement{
 				original: matches[1],
 				target:   matches[2],
 				lineNum:  lineNum,
 			})
 		}
 	}
+	return replacements
+}
 
+func validateGoModReplacement(rep goModReplacement, filePath, workspaceRoot string) (Finding, bool) {
 	sensitivePrefixes := []string{
 		"/etc", "/root", "/var", "/tmp", "/dev", "/proc", "/sys", "/opt",
 		"~", "/home", "/Users",
 	}
+	target := rep.target
+	cleanTarget := filepath.Clean(target)
+	isSuspicious := false
+	reason := ""
+	severity := RiskHigh
 
-	for _, rep := range replacements {
-		target := rep.target
-		cleanTarget := filepath.Clean(target)
-		isSuspicious := false
-		reason := ""
-		severity := RiskHigh
+	if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") ||
+		strings.HasPrefix(target, "git://") || strings.HasPrefix(target, "ftp://") ||
+		strings.HasPrefix(target, "ssh://") {
+		isSuspicious = true
+		severity = RiskCritical
+		reason = fmt.Sprintf("unsupported remote protocol URI %q", target)
+	}
 
-		// Check remote URLs in replace directive
-		if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") ||
-			strings.HasPrefix(target, "git://") || strings.HasPrefix(target, "ftp://") ||
-			strings.HasPrefix(target, "ssh://") {
-			isSuspicious = true
-			severity = RiskCritical
-			reason = fmt.Sprintf("unsupported remote protocol URI %q", target)
-		}
+	if !isSuspicious && (strings.Contains(target, "%2e") || strings.Contains(target, "%2f") ||
+		strings.Contains(target, `\x`) || strings.Contains(target, "\x00")) {
+		isSuspicious = true
+		severity = RiskCritical
+		reason = fmt.Sprintf("obfuscated or encoded path sequence %q", target)
+	}
 
-		// Check obfuscated path sequences
-		if !isSuspicious {
-			if strings.Contains(target, "%2e") || strings.Contains(target, "%2f") ||
-				strings.Contains(target, `\x`) || strings.Contains(target, "\x00") {
-				isSuspicious = true
-				severity = RiskCritical
-				reason = fmt.Sprintf("obfuscated or encoded path sequence %q", target)
-			}
-		}
-
-		// Check sensitive root paths
-		if !isSuspicious {
-			for _, prefix := range sensitivePrefixes {
-				if target == prefix || strings.HasPrefix(target, prefix+"/") {
-					// Check if target is outside workspace
-					if workspaceRoot == "" || !strings.HasPrefix(cleanTarget, filepath.Clean(workspaceRoot)) {
-						isSuspicious = true
-						severity = RiskCritical
-						reason = fmt.Sprintf("target points to sensitive system directory %q", target)
-						break
-					}
-				}
-			}
-		}
-
-		// Check path traversal escaping workspace
-		if !isSuspicious && strings.Contains(target, "..") {
-			if workspaceRoot != "" {
-				absTarget := filepath.Clean(filepath.Join(workspaceRoot, target))
-				rel, err := filepath.Rel(workspaceRoot, absTarget)
-				if err != nil || strings.HasPrefix(rel, "..") {
+	if !isSuspicious {
+		for _, prefix := range sensitivePrefixes {
+			if target == prefix || strings.HasPrefix(target, prefix+"/") {
+				if workspaceRoot == "" || !strings.HasPrefix(cleanTarget, filepath.Clean(workspaceRoot)) {
 					isSuspicious = true
 					severity = RiskCritical
-					reason = fmt.Sprintf("path traversal escapes workspace root: %q", target)
-				}
-			} else {
-				if strings.HasPrefix(cleanTarget, "..") {
-					isSuspicious = true
-					severity = RiskHigh
-					reason = fmt.Sprintf("relative path traversal targeting parent directories: %q", target)
+					reason = fmt.Sprintf("target points to sensitive system directory %q", target)
+					break
 				}
 			}
-		}
-
-		if isSuspicious {
-			relFile, _ := filepath.Rel(workspaceRoot, filePath)
-			if relFile == "" {
-				relFile = filePath
-			}
-			findings = append(findings, Finding{
-				RuleID:      "ARGUS-GO-01",
-				Severity:    severity,
-				Description: fmt.Sprintf("go.mod contains suspicious replace directive (%s)", reason),
-				Target:      fmt.Sprintf("%s:%d -> replace %s => %s", relFile, rep.lineNum, rep.original, rep.target),
-				Remediation: "Remove suspicious replace directives targeting sensitive or external paths.",
-			})
 		}
 	}
 
-	return findings
+	if !isSuspicious && strings.Contains(target, "..") {
+		if workspaceRoot != "" {
+			absTarget := filepath.Clean(filepath.Join(workspaceRoot, target))
+			rel, err := filepath.Rel(workspaceRoot, absTarget)
+			if err != nil || strings.HasPrefix(rel, "..") {
+				isSuspicious = true
+				severity = RiskCritical
+				reason = fmt.Sprintf("path traversal escapes workspace root: %q", target)
+			}
+		} else if strings.HasPrefix(cleanTarget, "..") {
+			isSuspicious = true
+			severity = RiskHigh
+			reason = fmt.Sprintf("relative path traversal targeting parent directories: %q", target)
+		}
+	}
+
+	if !isSuspicious {
+		return Finding{}, false
+	}
+	relFile, _ := filepath.Rel(workspaceRoot, filePath)
+	if relFile == "" {
+		relFile = filePath
+	}
+	return Finding{
+		RuleID:      "ARGUS-GO-01",
+		Severity:    severity,
+		Description: fmt.Sprintf("go.mod contains suspicious replace directive (%s)", reason),
+		Target:      fmt.Sprintf("%s:%d -> replace %s => %s", relFile, rep.lineNum, rep.original, rep.target),
+		Remediation: "Remove suspicious replace directives targeting sensitive or external paths.",
+	}, true
 }
 
 func inspectGoSourceFile(filePath, workspaceRoot string) ([]Finding, error) {

@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"context"
@@ -19,11 +19,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-func handleVet(args []string) {
-	os.Exit(runVet(args, os.Stdout, os.Stderr))
+func runVet(args []string, stdout, stderr io.Writer) int {
+	return runVetWithContext(context.Background(), args, stdout, stderr)
 }
 
-func runVet(args []string, stdout, stderr io.Writer) int {
+func runVetWithContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("airlock vet", flag.ContinueOnError)
 
 	strict := fs.Bool("strict", true, "Fail closed on High/Critical supply-chain findings and Siren sandbox misconfigurations (exit 30)")
@@ -54,7 +54,7 @@ func runVet(args []string, stdout, stderr io.Writer) int {
 	if ws == "" {
 		cwd, err := os.Getwd()
 		if err != nil {
-			fmt.Fprintf(stderr, "airlock vet: failed to get working directory: %v\n", err)
+			_, _ = fmt.Fprintf(stderr, "airlock vet: failed to get working directory: %v\n", err)
 			return 1
 		}
 		ws = cwd
@@ -62,93 +62,17 @@ func runVet(args []string, stdout, stderr io.Writer) int {
 
 	absWS, err := filepath.Abs(ws)
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock vet: invalid workspace path: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock vet: invalid workspace path: %v\n", err)
 		return 1
 	}
 
 	// 1. In --strict mode, run Siren hard-boundary profile linter first (RFC-2026-11-27-67)
 	var sirenFindings []vet.SirenFinding
 	if *strict {
-		rawCfg, effectiveCfg, cfgErr := loadVetConfigs(absWS, *configPath, *profileName)
-		if cfgErr != nil {
-			ffe := &ux.FixForwardError{
-				Tool:           "airlock",
-				Code:           "AIRLOCK_SIREN_CONFIG_ERROR",
-				Summary:        fmt.Sprintf("Failed to load policy config for strict linting: %v", cfgErr),
-				RemediationCmd: "airlock config validate",
-				WhyOneLiner:    "Strict profile vetting fails closed when policy configuration cannot be parsed.",
-				DeepWhy:        cfgErr.Error(),
-				References:     []string{"RFC-2026-11-27-67", "CWE-250"},
-				ExitCode:       vet.SirenExitCode,
-			}
-			_ = ffe.Render(stderr, *jsonOut, *showWhy)
-			return vet.SirenExitCode
-		}
-
-		compiledProfile, compileErr := loadOrCompileProfile(absWS, *sbplPath, *profileName, effectiveCfg)
-		if compileErr != nil {
-			ffe := &ux.FixForwardError{
-				Tool:           "airlock",
-				Code:           "AIRLOCK_SIREN_COMPILE_ERROR",
-				Summary:        fmt.Sprintf("Failed to synthesize sandbox profile for strict linting: %v", compileErr),
-				RemediationCmd: "airlock doctor",
-				WhyOneLiner:    "Strict profile vetting compiles the effective sandbox profile to verify kernel boundaries.",
-				DeepWhy:        compileErr.Error(),
-				References:     []string{"RFC-2026-11-27-67", "CWE-250"},
-				ExitCode:       vet.SirenExitCode,
-			}
-			_ = ffe.Render(stderr, *jsonOut, *showWhy)
-			return vet.SirenExitCode
-		}
-
-		lintTargetCfg := rawCfg
-		if lintTargetCfg == nil {
-			lintTargetCfg = effectiveCfg
-		}
-
-		var sirenErr error
-		sirenFindings, sirenErr = vet.VetProfileStrict(lintTargetCfg, compiledProfile)
-		if sirenErr != nil {
-			ffe := &ux.FixForwardError{
-				Tool:           "airlock",
-				Code:           "AIRLOCK_SIREN_PARSE_ERROR",
-				Summary:        fmt.Sprintf("Compiled profile failed strict AST verification: %v", sirenErr),
-				RemediationCmd: "airlock init --force",
-				WhyOneLiner:    "Airlock fails closed when a compiled sandbox profile contains malformed or unbalanced syntax.",
-				DeepWhy:        sirenErr.Error(),
-				References:     []string{"RFC-2026-11-27-67", "CWE-250"},
-				ExitCode:       vet.SirenExitCode,
-			}
-			if *jsonOut {
-				_ = ffe.Render(stdout, true, *showWhy)
-			} else {
-				_ = ffe.Render(stderr, false, *showWhy)
-			}
-			return vet.SirenExitCode
-		}
-
-		if len(sirenFindings) > 0 {
-			ffe := buildSirenFixForwardError(sirenFindings)
-			if *jsonOut {
-				payload := struct {
-					ExitCode        int                 `json:"exit_code"`
-					BlockExecution  bool                `json:"block_execution"`
-					SirenFindings   []vet.SirenFinding  `json:"siren_findings"`
-					FixForwardError *ux.FixForwardError `json:"fix_forward_error"`
-				}{
-					ExitCode:        vet.SirenExitCode,
-					BlockExecution:  true,
-					SirenFindings:   sirenFindings,
-					FixForwardError: ffe,
-				}
-				enc := json.NewEncoder(stdout)
-				enc.SetEscapeHTML(false)
-				enc.SetIndent("", "  ")
-				_ = enc.Encode(payload)
-			} else {
-				_ = ffe.Render(stderr, false, *showWhy)
-			}
-			return vet.SirenExitCode
+		var code int
+		sirenFindings, code = runStrictSirenLint(absWS, *configPath, *profileName, *sbplPath, *jsonOut, *showWhy, stdout, stderr)
+		if code != 0 {
+			return code
 		}
 	}
 
@@ -158,16 +82,109 @@ func runVet(args []string, stdout, stderr io.Writer) int {
 		ExternalTool: *vetTool,
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	vetCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	report, err := engine.Inspect(ctx, cmdArgs, absWS)
+	report, err := engine.Inspect(vetCtx, cmdArgs, absWS)
 	if err != nil {
-		fmt.Fprintf(stderr, "airlock vet: inspection failed: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock vet: inspection failed: %v\n", err)
 		return 1
 	}
 
-	if *jsonOut {
+	renderVetReport(stdout, absWS, cmdArgs, *strict, *jsonOut, *quiet, report, sirenFindings)
+
+	if report.BlockExecution {
+		return ux.ExitPolicyBlocked
+	}
+	return ux.ExitSuccess
+}
+
+func runStrictSirenLint(absWS, configPath, profileName, sbplPath string, jsonOut, showWhy bool, stdout, stderr io.Writer) ([]vet.SirenFinding, int) {
+	rawCfg, effectiveCfg, cfgErr := loadVetConfigs(absWS, configPath, profileName)
+	if cfgErr != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_SIREN_CONFIG_ERROR",
+			Summary:        fmt.Sprintf("Failed to load policy config for strict linting: %v", cfgErr),
+			RemediationCmd: "airlock config validate",
+			WhyOneLiner:    "Strict profile vetting fails closed when policy configuration cannot be parsed.",
+			DeepWhy:        cfgErr.Error(),
+			References:     []string{"RFC-2026-11-27-67", "CWE-250"},
+			ExitCode:       vet.SirenExitCode,
+		}
+		_ = ffe.Render(stderr, jsonOut, showWhy)
+		return nil, vet.SirenExitCode
+	}
+
+	compiledProfile, compileErr := loadOrCompileProfile(absWS, sbplPath, profileName, effectiveCfg)
+	if compileErr != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_SIREN_COMPILE_ERROR",
+			Summary:        fmt.Sprintf("Failed to synthesize sandbox profile for strict linting: %v", compileErr),
+			RemediationCmd: "airlock doctor",
+			WhyOneLiner:    "Strict profile vetting compiles the effective sandbox profile to verify kernel boundaries.",
+			DeepWhy:        compileErr.Error(),
+			References:     []string{"RFC-2026-11-27-67", "CWE-250"},
+			ExitCode:       vet.SirenExitCode,
+		}
+		_ = ffe.Render(stderr, jsonOut, showWhy)
+		return nil, vet.SirenExitCode
+	}
+
+	lintTargetCfg := rawCfg
+	if lintTargetCfg == nil {
+		lintTargetCfg = effectiveCfg
+	}
+
+	sirenFindings, sirenErr := vet.VetProfileStrict(lintTargetCfg, compiledProfile)
+	if sirenErr != nil {
+		ffe := &ux.FixForwardError{
+			Tool:           "airlock",
+			Code:           "AIRLOCK_SIREN_PARSE_ERROR",
+			Summary:        fmt.Sprintf("Compiled profile failed strict AST verification: %v", sirenErr),
+			RemediationCmd: "airlock init --force",
+			WhyOneLiner:    "Airlock fails closed when a compiled sandbox profile contains malformed or unbalanced syntax.",
+			DeepWhy:        sirenErr.Error(),
+			References:     []string{"RFC-2026-11-27-67", "CWE-250"},
+			ExitCode:       vet.SirenExitCode,
+		}
+		if jsonOut {
+			_ = ffe.Render(stdout, true, showWhy)
+		} else {
+			_ = ffe.Render(stderr, false, showWhy)
+		}
+		return nil, vet.SirenExitCode
+	}
+
+	if len(sirenFindings) > 0 {
+		ffe := buildSirenFixForwardError(sirenFindings)
+		if jsonOut {
+			payload := struct {
+				ExitCode        int                 `json:"exit_code"`
+				BlockExecution  bool                `json:"block_execution"`
+				SirenFindings   []vet.SirenFinding  `json:"siren_findings"`
+				FixForwardError *ux.FixForwardError `json:"fix_forward_error"`
+			}{
+				ExitCode:        vet.SirenExitCode,
+				BlockExecution:  true,
+				SirenFindings:   sirenFindings,
+				FixForwardError: ffe,
+			}
+			enc := json.NewEncoder(stdout)
+			enc.SetEscapeHTML(false)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(payload)
+		} else {
+			_ = ffe.Render(stderr, false, showWhy)
+		}
+		return nil, vet.SirenExitCode
+	}
+	return sirenFindings, 0
+}
+
+func renderVetReport(stdout io.Writer, absWS string, cmdArgs []string, strict, jsonOut, quiet bool, report *vet.Report, sirenFindings []vet.SirenFinding) {
+	if jsonOut {
 		payload := struct {
 			*vet.Report
 			SirenFindings []vet.SirenFinding `json:"siren_findings"`
@@ -179,55 +196,53 @@ func runVet(args []string, stdout, stderr io.Writer) int {
 			payload.SirenFindings = []vet.SirenFinding{}
 		}
 		data, _ := json.MarshalIndent(payload, "", "  ")
-		fmt.Fprintln(stdout, string(data))
-	} else if !*quiet || report.BlockExecution {
-		fmt.Fprintln(stdout, "Argus Supply Chain Static Analysis & Threat Inspection")
-		fmt.Fprintln(stdout, "=======================================================")
-		fmt.Fprintf(stdout, "Workspace Root: %s\n", absWS)
-		if len(cmdArgs) > 0 {
-			fmt.Fprintf(stdout, "Target Command: %s\n", strings.Join(cmdArgs, " "))
-		}
-		fmt.Fprintf(stdout, "Duration:       %d ms\n", report.DurationMs)
-		fmt.Fprintf(stdout, "Overall Risk:   %s\n", report.MaxRisk)
-		if *strict {
-			fmt.Fprintln(stdout, "Siren Profile:  PASS (0 hard-boundary misconfigurations)")
-		}
-		fmt.Fprintln(stdout)
+		_, _ = fmt.Fprintln(stdout, string(data))
+		return
+	}
+	if quiet && !report.BlockExecution {
+		return
+	}
+	_, _ = fmt.Fprintln(stdout, "Argus Supply Chain Static Analysis & Threat Inspection")
+	_, _ = fmt.Fprintln(stdout, "=======================================================")
+	_, _ = fmt.Fprintf(stdout, "Workspace Root: %s\n", absWS)
+	if len(cmdArgs) > 0 {
+		_, _ = fmt.Fprintf(stdout, "Target Command: %s\n", strings.Join(cmdArgs, " "))
+	}
+	_, _ = fmt.Fprintf(stdout, "Duration:       %d ms\n", report.DurationMs)
+	_, _ = fmt.Fprintf(stdout, "Overall Risk:   %s\n", report.MaxRisk)
+	if strict {
+		_, _ = fmt.Fprintln(stdout, "Siren Profile:  PASS (0 hard-boundary misconfigurations)")
+	}
+	_, _ = fmt.Fprintln(stdout)
 
-		if len(report.Findings) == 0 {
-			fmt.Fprintln(stdout, "  ✓ PASS: Zero supply-chain threats or suspicious lifecycle hooks detected.")
-		} else {
-			for _, f := range report.Findings {
-				var sym string
-				switch f.Severity {
-				case vet.RiskCritical, vet.RiskHigh:
-					sym = "❌"
-				case vet.RiskMedium:
-					sym = "⚠️"
-				default:
-					sym = "ℹ️"
-				}
-				fmt.Fprintf(stdout, "  %s [%s] %s: %s\n", sym, f.Severity, f.RuleID, f.Description)
-				if f.Target != "" {
-					fmt.Fprintf(stdout, "         Target: %s\n", f.Target)
-				}
-				if f.Remediation != "" {
-					fmt.Fprintf(stdout, "         Action: %s\n", f.Remediation)
-				}
+	if len(report.Findings) == 0 {
+		_, _ = fmt.Fprintln(stdout, "  ✓ PASS: Zero supply-chain threats or suspicious lifecycle hooks detected.")
+	} else {
+		for _, f := range report.Findings {
+			var sym string
+			switch f.Severity {
+			case vet.RiskCritical, vet.RiskHigh:
+				sym = "❌"
+			case vet.RiskMedium:
+				sym = "⚠️"
+			default:
+				sym = "ℹ️"
+			}
+			_, _ = fmt.Fprintf(stdout, "  %s [%s] %s: %s\n", sym, f.Severity, f.RuleID, f.Description)
+			if f.Target != "" {
+				_, _ = fmt.Fprintf(stdout, "         Target: %s\n", f.Target)
+			}
+			if f.Remediation != "" {
+				_, _ = fmt.Fprintf(stdout, "         Action: %s\n", f.Remediation)
 			}
 		}
-		fmt.Fprintln(stdout, "-------------------------------------------------------")
-		if report.BlockExecution {
-			fmt.Fprintf(stdout, "Status: BLOCKED (%d finding(s) require remediation before execution)\n", len(report.Findings))
-		} else {
-			fmt.Fprintln(stdout, "Status: PASSED")
-		}
 	}
-
+	_, _ = fmt.Fprintln(stdout, "-------------------------------------------------------")
 	if report.BlockExecution {
-		return ux.ExitPolicyBlocked
+		_, _ = fmt.Fprintf(stdout, "Status: BLOCKED (%d finding(s) require remediation before execution)\n", len(report.Findings))
+	} else {
+		_, _ = fmt.Fprintln(stdout, "Status: PASSED")
 	}
-	return ux.ExitSuccess
 }
 
 func buildSirenFixForwardError(findings []vet.SirenFinding) *ux.FixForwardError {
@@ -310,7 +325,7 @@ func loadVetConfigs(workspaceRoot, explicitConfigPath, profileName string) (rawC
 }
 
 func parseRawConfigFile(path string) (*config.Config, error) {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) //nolint:gosec // user-specified workspace config/SBPL path
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +347,7 @@ func parseRawConfigFile(path string) (*config.Config, error) {
 
 func loadOrCompileProfile(workspaceRoot, sbplPath, profileName string, cfg *config.Config) (string, error) {
 	if sbplPath != "" {
-		data, err := os.ReadFile(sbplPath)
+		data, err := os.ReadFile(sbplPath) //nolint:gosec // user-specified workspace config/SBPL path
 		if err != nil {
 			return "", fmt.Errorf("read compiled profile %q: %w", sbplPath, err)
 		}

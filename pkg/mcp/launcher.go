@@ -334,84 +334,92 @@ func (l *Launcher) Launch(ctx context.Context, cmd []string) (int, error) {
 		Stderr:        l.cfg.Stderr,
 	}
 
-	if activePolicy, policyActive, pErr := epvp.LoadFromEnv(); pErr != nil {
-		return 30, pErr
-	} else if policyActive {
-		if pErr := activePolicy.CheckRun(epvp.RunCheckRequest{
-			ProfileName:       "mcp",
-			HasAllowEgress:    l.cfg.AllowNetwork != "",
-			HasLoopbackAllows: isLoopbackHostPort(l.cfg.AllowNetwork),
-			KeepEnv:           keepEnv,
-			WorkspaceRoot:     workspaceRoot,
-			ExplicitWorkspace: l.cfg.Workspace != "",
-		}); pErr != nil {
-			return 30, pErr
-		}
-		opts.AntiLoopback = activePolicy.BlockLoopbackNet
-		if activePolicy.DenyNetworkEgress {
-			opts.Airgap = true
-			opts.AllowNetwork = ""
-		}
-		if activePolicy.StrictHome {
-			opts.StrictHome = true
-		}
-		if len(activePolicy.RestrictedPaths) > 0 {
-			opts.ExtraDenyRead = append(opts.ExtraDenyRead, activePolicy.RestrictedPaths...)
-			opts.ExtraDenyWrite = append(opts.ExtraDenyWrite, activePolicy.RestrictedPaths...)
-		}
-		if len(activePolicy.StripEnvVars) > 0 {
-			opts.DenyEnv = append(opts.DenyEnv, activePolicy.StripEnvVars...)
-		}
-		if activePolicy.ProfileMode == "read-only" && workspaceRoot != "" {
-			canonWS := workspaceRoot
-			if resWS, rErr := filepath.EvalSymlinks(workspaceRoot); rErr == nil && resWS != "" {
-				canonWS = resWS
-			}
-			opts.ExtraDenyWrite = append(opts.ExtraDenyWrite, canonWS)
-		}
+	if err := l.applyLaunchPolicy(&opts, workspaceRoot, keepEnv); err != nil {
+		return 30, err
 	}
 
-	// 2. Intercept command and determine runtime type
 	cmdType := DetectCommandType(cmd)
-
-	// 3. Lockfile integrity check or auto-freeze
 	bundleHash := ComputeBundleFingerprint(cmd)
 	serverCacheDir := filepath.Join(l.cfg.CacheDir, bundleHash)
 
-	if l.cfg.Lockfile != "" {
-		if _, err := VerifyLockfile(l.cfg.Lockfile, cmd); err != nil {
-			return 1, fmt.Errorf("airlock mcp: %w", err)
-		}
-	} else {
-		// Auto-freeze lockfile in cache dir if --lockfile is omitted
-		cacheLockfile := filepath.Join(serverCacheDir, "lock.json")
-		if _, err := os.Stat(cacheLockfile); err == nil {
-			if _, err := VerifyLockfile(cacheLockfile, cmd); err != nil {
-				return 1, fmt.Errorf("airlock mcp: cached %w", err)
-			}
-		} else {
-			if _, err := CreateLockfile(cacheLockfile, cmd); err != nil {
-				return 1, fmt.Errorf("airlock mcp: failed to freeze lockfile: %w", err)
-			}
-		}
+	if err := l.verifyOrFreezeLockfile(serverCacheDir, cmd); err != nil {
+		return 1, err
 	}
 
-	// 4. Inject offline execution environment variables to prevent runtime transitive resolution drift
-	offlineEnv := GetOfflineEnv(cmdType, l.cfg.CacheDir)
-	opts.ExtraEnv = offlineEnv
+	opts.ExtraEnv = GetOfflineEnv(cmdType, l.cfg.CacheDir)
 	opts.ExtraAllowRead = []string{l.cfg.CacheDir, serverCacheDir}
 
-	// Ensure cache subdirectories exist
 	_ = os.MkdirAll(filepath.Join(l.cfg.CacheDir, "npm"), 0755)
 	_ = os.MkdirAll(filepath.Join(l.cfg.CacheDir, "wheels"), 0755)
 	_ = os.MkdirAll(filepath.Join(l.cfg.CacheDir, "uv"), 0755)
 	_ = os.MkdirAll(serverCacheDir, 0755)
 
-	// 5. Execute within Tier 1 Sandbox Engine
 	engine, err := l.engineLoader(opts)
 	if err != nil {
 		return 1, fmt.Errorf("airlock mcp: failed to initialize sandbox engine: %w", err)
 	}
-
 	return engine.Execute(ctx, cmd)
+}
+
+func (l *Launcher) applyLaunchPolicy(opts *sandbox.SandboxOpts, workspaceRoot string, keepEnv []string) error {
+	activePolicy, policyActive, pErr := epvp.LoadFromEnv()
+	if pErr != nil {
+		return pErr
+	}
+	if !policyActive {
+		return nil
+	}
+	if pErr := activePolicy.CheckRun(epvp.RunCheckRequest{
+		ProfileName:       "mcp",
+		HasAllowEgress:    l.cfg.AllowNetwork != "",
+		HasLoopbackAllows: isLoopbackHostPort(l.cfg.AllowNetwork),
+		KeepEnv:           keepEnv,
+		WorkspaceRoot:     workspaceRoot,
+		ExplicitWorkspace: l.cfg.Workspace != "",
+	}); pErr != nil {
+		return pErr
+	}
+	opts.AntiLoopback = activePolicy.BlockLoopbackNet
+	if activePolicy.DenyNetworkEgress {
+		opts.Airgap = true
+		opts.AllowNetwork = ""
+	}
+	if activePolicy.StrictHome {
+		opts.StrictHome = true
+	}
+	if len(activePolicy.RestrictedPaths) > 0 {
+		opts.ExtraDenyRead = append(opts.ExtraDenyRead, activePolicy.RestrictedPaths...)
+		opts.ExtraDenyWrite = append(opts.ExtraDenyWrite, activePolicy.RestrictedPaths...)
+	}
+	if len(activePolicy.StripEnvVars) > 0 {
+		opts.DenyEnv = append(opts.DenyEnv, activePolicy.StripEnvVars...)
+	}
+	if activePolicy.ProfileMode == "read-only" && workspaceRoot != "" {
+		canonWS := workspaceRoot
+		if resWS, rErr := filepath.EvalSymlinks(workspaceRoot); rErr == nil && resWS != "" {
+			canonWS = resWS
+		}
+		opts.ExtraDenyWrite = append(opts.ExtraDenyWrite, canonWS)
+	}
+	return nil
+}
+
+func (l *Launcher) verifyOrFreezeLockfile(serverCacheDir string, cmd []string) error {
+	if l.cfg.Lockfile != "" {
+		if _, err := VerifyLockfile(l.cfg.Lockfile, cmd); err != nil {
+			return fmt.Errorf("airlock mcp: %w", err)
+		}
+		return nil
+	}
+	cacheLockfile := filepath.Join(serverCacheDir, "lock.json")
+	if _, err := os.Stat(cacheLockfile); err == nil {
+		if _, err := VerifyLockfile(cacheLockfile, cmd); err != nil {
+			return fmt.Errorf("airlock mcp: cached %w", err)
+		}
+		return nil
+	}
+	if _, err := CreateLockfile(cacheLockfile, cmd); err != nil {
+		return fmt.Errorf("airlock mcp: failed to freeze lockfile: %w", err)
+	}
+	return nil
 }

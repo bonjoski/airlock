@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"context"
@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/bonjoski/airlock/pkg/epvp"
 	"github.com/bonjoski/airlock/pkg/mcp"
@@ -14,11 +13,11 @@ import (
 	"github.com/bonjoski/airlock/pkg/version"
 )
 
-func runMCP(args []string, stdout, stderr io.Writer) int {
+func runMCPWithContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "wrap":
-			return runMCPWrap(args[1:], stdout, stderr)
+			return runMCPWrap(ctx, args[1:], stdin, stdout, stderr)
 		case "help", "-h", "--help":
 			_, _ = fmt.Fprintln(stdout, `Airlock MCP — Model Context Protocol Stdio Server & Offline Server Wrapper
 
@@ -37,15 +36,15 @@ Subcommands:
 		}
 	}
 
-	server := mcp.NewServer(os.Stdin, stdout, mcp.WithVersion(version.Version))
-	if err := server.Serve(context.Background()); err != nil {
-		fmt.Fprintf(stderr, "airlock mcp: server error: %v\n", err)
+	server := mcp.NewServer(stdin, stdout, mcp.WithVersion(version.Version))
+	if err := server.Serve(ctx); err != nil {
+		_, _ = fmt.Fprintf(stderr, "airlock mcp: server error: %v\n", err)
 		return ux.ExitError
 	}
 	return ux.ExitSuccess
 }
 
-func runMCPWrap(args []string, stdout, stderr io.Writer) int {
+func runMCPWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("airlock mcp wrap", flag.ContinueOnError)
 
 	var (
@@ -84,12 +83,12 @@ func runMCPWrap(args []string, stdout, stderr io.Writer) int {
 		CacheDir:     cacheDir,
 		AllowNetwork: allowNetwork,
 		Workspace:    workspace,
-		Stdin:        os.Stdin,
+		Stdin:        stdin,
 		Stdout:       stdout,
 		Stderr:       stderr,
 	})
 
-	exitCode, err := launcher.Launch(context.Background(), cmdArgs)
+	exitCode, err := launcher.Launch(ctx, cmdArgs)
 	if err != nil {
 		if exitCode == ux.ExitPolicyBlocked {
 			field := "$"
@@ -110,7 +109,7 @@ func runMCPWrap(args []string, stdout, stderr io.Writer) int {
 			_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
 			return ux.ExitPolicyBlocked
 		}
-		fmt.Fprintf(stderr, "airlock mcp wrap: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "airlock mcp wrap: %v\n", err)
 		return exitCode
 	}
 

@@ -166,10 +166,7 @@ func AnalyzeELF(path string, arch string) (*ELFAnalysisResult, error) {
 	if arch == "" {
 		arch = runtime.GOARCH
 	}
-
-	res := &ELFAnalysisResult{
-		Path: path,
-	}
+	res := &ELFAnalysisResult{Path: path}
 
 	file, err := os.Open(path)
 	if err != nil {
@@ -179,7 +176,6 @@ func AnalyzeELF(path string, arch string) (*ELFAnalysisResult, error) {
 
 	elfFile, err := elf.NewFile(file)
 	if err != nil {
-		// Not an ELF binary (e.g. script, Mach-O, PE). Fail closed by not pruning.
 		res.IsELF = false
 		res.Prunable = false
 		return res, nil
@@ -187,90 +183,68 @@ func AnalyzeELF(path string, arch string) (*ELFAnalysisResult, error) {
 	defer elfFile.Close()
 
 	res.IsELF = true
-
-	// Check if dynamically linked
 	hasInterp := elfFile.Section(".interp") != nil
 	imported, _ := elfFile.ImportedSymbols()
 	dynSyms, _ := elfFile.DynamicSymbols()
 
 	if hasInterp || len(imported) > 0 || len(dynSyms) > 0 {
-		res.IsDynamic = true
-		res.IsStatic = false
-
-		detected := make(map[string]struct{})
-
-		for _, imp := range imported {
-			symName := strings.TrimSpace(imp.Name)
-			if isNetworkSymbol(symName) {
-				detected[symName] = struct{}{}
-			}
-		}
-
-		for _, dyn := range dynSyms {
-			symName := strings.TrimSpace(dyn.Name)
-			if isNetworkSymbol(symName) {
-				detected[symName] = struct{}{}
-			}
-		}
-
-		for sym := range detected {
-			res.DetectedSymbols = append(res.DetectedSymbols, sym)
-		}
-
-		if len(res.DetectedSymbols) > 0 {
-			res.HasNetworkSymbols = true
-			res.Prunable = false
-		} else {
-			res.HasNetworkSymbols = false
-			res.Prunable = true
-		}
+		analyzeDynamicELF(elfFile, imported, dynSyms, res)
 	} else {
-		// Statically linked binary
-		res.IsStatic = true
-		res.IsDynamic = false
-
-		symtab := elfFile.Section(".symtab")
-		if symtab == nil {
-			// Statically linked and stripped! Fail-closed: cannot verify absence of networking.
-			res.IsStripped = true
-			res.Prunable = false
-			return res, nil
-		}
-
-		syms, err := elfFile.Symbols()
-		if err != nil || len(syms) == 0 {
-			res.IsStripped = true
-			res.Prunable = false
-			return res, nil
-		}
-
-		detected := make(map[string]struct{})
-		for _, sym := range syms {
-			symName := strings.TrimSpace(sym.Name)
-			if isNetworkSymbol(symName) {
-				detected[symName] = struct{}{}
-			}
-		}
-
-		for sym := range detected {
-			res.DetectedSymbols = append(res.DetectedSymbols, sym)
-		}
-
-		if len(res.DetectedSymbols) > 0 {
-			res.HasNetworkSymbols = true
-			res.Prunable = false
-		} else {
-			res.HasNetworkSymbols = false
-			res.Prunable = true
-		}
+		analyzeStaticELF(elfFile, res)
 	}
 
 	if res.Prunable {
-		syscalls, err := NetworkSyscalls(arch)
-		if err == nil {
+		if syscalls, err := NetworkSyscalls(arch); err == nil {
 			res.PrunedSyscallNrs = syscalls
 		}
 	}
-
 	return res, nil
+}
+
+func analyzeDynamicELF(_ *elf.File, imported []elf.ImportedSymbol, dynSyms []elf.Symbol, res *ELFAnalysisResult) {
+	res.IsDynamic = true
+	res.IsStatic = false
+	detected := make(map[string]struct{})
+	for _, imp := range imported {
+		if symName := strings.TrimSpace(imp.Name); isNetworkSymbol(symName) {
+			detected[symName] = struct{}{}
+		}
+	}
+	for _, dyn := range dynSyms {
+		if symName := strings.TrimSpace(dyn.Name); isNetworkSymbol(symName) {
+			detected[symName] = struct{}{}
+		}
+	}
+	for sym := range detected {
+		res.DetectedSymbols = append(res.DetectedSymbols, sym)
+	}
+	res.HasNetworkSymbols = len(res.DetectedSymbols) > 0
+	res.Prunable = !res.HasNetworkSymbols
+}
+
+func analyzeStaticELF(elfFile *elf.File, res *ELFAnalysisResult) {
+	res.IsStatic = true
+	res.IsDynamic = false
+	if elfFile.Section(".symtab") == nil {
+		res.IsStripped = true
+		res.Prunable = false
+		return
+	}
+	syms, err := elfFile.Symbols()
+	if err != nil || len(syms) == 0 {
+		res.IsStripped = true
+		res.Prunable = false
+		return
+	}
+	detected := make(map[string]struct{})
+	for _, sym := range syms {
+		if symName := strings.TrimSpace(sym.Name); isNetworkSymbol(symName) {
+			detected[symName] = struct{}{}
+		}
+	}
+	for sym := range detected {
+		res.DetectedSymbols = append(res.DetectedSymbols, sym)
+	}
+	res.HasNetworkSymbols = len(res.DetectedSymbols) > 0
+	res.Prunable = !res.HasNetworkSymbols
 }

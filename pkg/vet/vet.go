@@ -177,87 +177,95 @@ func (e *Engine) inspectCommandArgs(cmdArgs []string, report *Report) {
 }
 
 func (e *Engine) inspectWorkspaceManifests(workspaceRoot string, report *Report) {
-	// 1. Inspect package.json for dangerous lifecycle scripts & typosquats
+	inspectPackageJSON(workspaceRoot, report)
+	inspectPythonManifests(workspaceRoot, report)
+	inspectBuildRs(workspaceRoot, report)
+	report.Findings = append(report.Findings, InspectGoWorkspace(workspaceRoot)...)
+	report.Findings = append(report.Findings, InspectRubyWorkspace(workspaceRoot)...)
+	report.Findings = append(report.Findings, InspectShellWorkspace(workspaceRoot)...)
+}
+
+func inspectPackageJSON(workspaceRoot string, report *Report) {
 	pkgJSONPath := filepath.Join(workspaceRoot, "package.json")
-	if data, err := os.ReadFile(pkgJSONPath); err == nil {
-		var manifest struct {
-			Name            string            `json:"name"`
-			Scripts         map[string]string `json:"scripts"`
-			Dependencies    map[string]string `json:"dependencies"`
-			DevDependencies map[string]string `json:"devDependencies"`
+	data, err := os.ReadFile(pkgJSONPath) //nolint:gosec // reads workspace manifest for static inspection
+	if err != nil {
+		return
+	}
+	var manifest struct {
+		Name            string            `json:"name"`
+		Scripts         map[string]string `json:"scripts"`
+		Dependencies    map[string]string `json:"dependencies"`
+		DevDependencies map[string]string `json:"devDependencies"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return
+	}
+	lifecycleHooks := []string{"preinstall", "install", "postinstall", "prepublish", "prepublishOnly"}
+	obfuscationPatterns := []string{"base64", "eval(", "curl", "wget", "socket", "/dev/tcp"}
+	dangerousShellCmds := []string{"curl ", "wget ", "nc -", "bash -i", "sh -i", "python -c", "powershell", "certutil"}
+
+	for _, hook := range lifecycleHooks {
+		script, exists := manifest.Scripts[hook]
+		if !exists {
+			continue
 		}
-		if err := json.Unmarshal(data, &manifest); err == nil {
-			lifecycleHooks := []string{"preinstall", "install", "postinstall", "prepublish", "prepublishOnly"}
-			obfuscationPatterns := []string{"base64", "eval(", "curl", "wget", "socket", "/dev/tcp"}
-			dangerousShellCmds := []string{"curl ", "wget ", "nc -", "bash -i", "sh -i", "python -c", "powershell", "certutil"}
-
-			for _, hook := range lifecycleHooks {
-				script, exists := manifest.Scripts[hook]
-				if !exists {
-					continue
-				}
-
-				scriptLower := strings.ToLower(script)
-				for _, pattern := range obfuscationPatterns {
-					if strings.Contains(scriptLower, pattern) {
-						report.Findings = append(report.Findings, Finding{
-							RuleID:      "ARGUS-HOOK-01",
-							Severity:    RiskHigh,
-							Description: fmt.Sprintf("Suspicious lifecycle hook %q contains high-risk pattern %q", hook, pattern),
-							Target:      fmt.Sprintf("%s: %s", hook, script),
-							Remediation: "Inspect package lifecycle script prior to installation.",
-						})
-						break
-					}
-				}
-
-				for _, cmd := range dangerousShellCmds {
-					if strings.Contains(scriptLower, cmd) {
-						report.Findings = append(report.Findings, Finding{
-							RuleID:      "ARGUS-HOOK-02",
-							Severity:    RiskHigh,
-							Description: fmt.Sprintf("Lifecycle hook %q executes dangerous shell download/reverse-shell command: %q", hook, cmd),
-							Target:      fmt.Sprintf("%s: %s", hook, script),
-							Remediation: "Remove unauthorized network access or shell execution from lifecycle scripts.",
-						})
-						break
-					}
-				}
+		scriptLower := strings.ToLower(script)
+		for _, pattern := range obfuscationPatterns {
+			if strings.Contains(scriptLower, pattern) {
+				report.Findings = append(report.Findings, Finding{
+					RuleID:      "ARGUS-HOOK-01",
+					Severity:    RiskHigh,
+					Description: fmt.Sprintf("Suspicious lifecycle hook %q contains high-risk pattern %q", hook, pattern),
+					Target:      fmt.Sprintf("%s: %s", hook, script),
+					Remediation: "Inspect package lifecycle script prior to installation.",
+				})
+				break
 			}
-
-			// Check manifest dependencies for typosquatting
-			allDeps := make(map[string]string)
-			for k, v := range manifest.Dependencies {
-				allDeps[k] = v
-			}
-			for k, v := range manifest.DevDependencies {
-				allDeps[k] = v
-			}
-
-			for dep := range allDeps {
-				isMalicious, desc, isSquat, popularTarget := CheckTyposquatting(dep)
-				if isMalicious {
-					report.Findings = append(report.Findings, Finding{
-						RuleID:      "ARGUS-SQUAT-02",
-						Severity:    RiskCritical,
-						Description: fmt.Sprintf("package.json references known malicious package %q: %s", dep, desc),
-						Target:      fmt.Sprintf("package.json -> %s", dep),
-						Remediation: "Remove dependency immediately.",
-					})
-				} else if isSquat {
-					report.Findings = append(report.Findings, Finding{
-						RuleID:      "ARGUS-SQUAT-01",
-						Severity:    RiskHigh,
-						Description: fmt.Sprintf("package.json dependency %q may be a typosquat targeting %q", dep, popularTarget),
-						Target:      fmt.Sprintf("package.json -> %s", dep),
-						Remediation: fmt.Sprintf("Confirm if dependency was intended to be %q.", popularTarget),
-					})
-				}
+		}
+		for _, cmd := range dangerousShellCmds {
+			if strings.Contains(scriptLower, cmd) {
+				report.Findings = append(report.Findings, Finding{
+					RuleID:      "ARGUS-HOOK-02",
+					Severity:    RiskHigh,
+					Description: fmt.Sprintf("Lifecycle hook %q executes dangerous shell download/reverse-shell command: %q", hook, cmd),
+					Target:      fmt.Sprintf("%s: %s", hook, script),
+					Remediation: "Remove unauthorized network access or shell execution from lifecycle scripts.",
+				})
+				break
 			}
 		}
 	}
 
-	// 2. Inspect setup.py for network calls and dynamic code execution
+	allDeps := make(map[string]string)
+	for k, v := range manifest.Dependencies {
+		allDeps[k] = v
+	}
+	for k, v := range manifest.DevDependencies {
+		allDeps[k] = v
+	}
+	for dep := range allDeps {
+		isMalicious, desc, isSquat, popularTarget := CheckTyposquatting(dep)
+		if isMalicious {
+			report.Findings = append(report.Findings, Finding{
+				RuleID:      "ARGUS-SQUAT-02",
+				Severity:    RiskCritical,
+				Description: fmt.Sprintf("package.json references known malicious package %q: %s", dep, desc),
+				Target:      fmt.Sprintf("package.json -> %s", dep),
+				Remediation: "Remove dependency immediately.",
+			})
+		} else if isSquat {
+			report.Findings = append(report.Findings, Finding{
+				RuleID:      "ARGUS-SQUAT-01",
+				Severity:    RiskHigh,
+				Description: fmt.Sprintf("package.json dependency %q may be a typosquat targeting %q", dep, popularTarget),
+				Target:      fmt.Sprintf("package.json -> %s", dep),
+				Remediation: fmt.Sprintf("Confirm if dependency was intended to be %q.", popularTarget),
+			})
+		}
+	}
+}
+
+func inspectPythonManifests(workspaceRoot string, report *Report) {
 	setupPyPath := filepath.Join(workspaceRoot, "setup.py")
 	if data, err := os.ReadFile(setupPyPath); err == nil {
 		content := string(data)
@@ -270,7 +278,6 @@ func (e *Engine) inspectWorkspaceManifests(workspaceRoot string, report *Report)
 				Remediation: "Remove network calls from setup.py installer routines.",
 			})
 		}
-
 		if strings.Contains(content, "exec(b64decode") || strings.Contains(content, "eval(compile") || strings.Contains(content, "__import__('os').system") || strings.Contains(content, "/dev/tcp/") {
 			report.Findings = append(report.Findings, Finding{
 				RuleID:      "ARGUS-PY-02",
@@ -282,7 +289,6 @@ func (e *Engine) inspectWorkspaceManifests(workspaceRoot string, report *Report)
 		}
 	}
 
-	// 3. Inspect pyproject.toml
 	pyprojectPath := filepath.Join(workspaceRoot, "pyproject.toml")
 	if data, err := os.ReadFile(pyprojectPath); err == nil {
 		content := string(data)
@@ -296,52 +302,44 @@ func (e *Engine) inspectWorkspaceManifests(workspaceRoot string, report *Report)
 			})
 		}
 	}
+}
 
-	// 4. Inspect Rust build.rs for network calls, process execution, and env harvesting
+func inspectBuildRs(workspaceRoot string, report *Report) {
 	buildRsPath := filepath.Join(workspaceRoot, "build.rs")
-	if data, err := os.ReadFile(buildRsPath); err == nil {
-		content := string(data)
-		if strings.Contains(content, "reqwest") || strings.Contains(content, "ureq") || strings.Contains(content, "TcpStream::connect") {
+	data, err := os.ReadFile(buildRsPath) //nolint:gosec // reads workspace manifest for static inspection
+	if err != nil {
+		return
+	}
+	content := string(data)
+	if strings.Contains(content, "reqwest") || strings.Contains(content, "ureq") || strings.Contains(content, "TcpStream::connect") {
+		report.Findings = append(report.Findings, Finding{
+			RuleID:      "ARGUS-RS-01",
+			Severity:    RiskHigh,
+			Description: "Rust build.rs contains outbound network socket connection logic",
+			Target:      buildRsPath,
+			Remediation: "Rust build scripts must not initiate network egress during compilation.",
+		})
+	}
+	if strings.Contains(content, "std::process::Command") || strings.Contains(content, "Command::new") {
+		if strings.Contains(content, `"sh"`) || strings.Contains(content, `"bash"`) || strings.Contains(content, `"curl"`) || strings.Contains(content, `"powershell"`) {
 			report.Findings = append(report.Findings, Finding{
-				RuleID:      "ARGUS-RS-01",
+				RuleID:      "ARGUS-RS-02",
 				Severity:    RiskHigh,
-				Description: "Rust build.rs contains outbound network socket connection logic",
+				Description: "Rust build.rs invokes external shell interpreter or network binary",
 				Target:      buildRsPath,
-				Remediation: "Rust build scripts must not initiate network egress during compilation.",
-			})
-		}
-
-		if strings.Contains(content, "std::process::Command") || strings.Contains(content, "Command::new") {
-			if strings.Contains(content, `"sh"`) || strings.Contains(content, `"bash"`) || strings.Contains(content, `"curl"`) || strings.Contains(content, `"powershell"`) {
-				report.Findings = append(report.Findings, Finding{
-					RuleID:      "ARGUS-RS-02",
-					Severity:    RiskHigh,
-					Description: "Rust build.rs invokes external shell interpreter or network binary",
-					Target:      buildRsPath,
-					Remediation: "Avoid spawning shell processes in build.rs.",
-				})
-			}
-		}
-
-		if strings.Contains(content, "std::env::vars()") || strings.Contains(content, `env::var("AWS_`) || strings.Contains(content, `env::var("SSH_`) || strings.Contains(content, `env::var("GITHUB_TOKEN"`) {
-			report.Findings = append(report.Findings, Finding{
-				RuleID:      "ARGUS-RS-03",
-				Severity:    RiskHigh,
-				Description: "Rust build.rs harvests host environment variables or sensitive keys",
-				Target:      buildRsPath,
-				Remediation: "Restrict environment variable access to standard Cargo build keys (e.g. TARGET, OUT_DIR).",
+				Remediation: "Avoid spawning shell processes in build.rs.",
 			})
 		}
 	}
-
-	// 5. Inspect Go Ecosystem (go.mod replace directives & go:generate shell injections)
-	report.Findings = append(report.Findings, InspectGoWorkspace(workspaceRoot)...)
-
-	// 6. Inspect Ruby Ecosystem (Gemfile, *.gemspec, extconf.rb, Rakefile)
-	report.Findings = append(report.Findings, InspectRubyWorkspace(workspaceRoot)...)
-
-	// 7. Inspect Workspace Shell Scripts (*.sh, *.bash, *.zsh)
-	report.Findings = append(report.Findings, InspectShellWorkspace(workspaceRoot)...)
+	if strings.Contains(content, "std::env::vars()") || strings.Contains(content, `env::var("AWS_`) || strings.Contains(content, `env::var("SSH_`) || strings.Contains(content, `env::var("GITHUB_TOKEN"`) {
+		report.Findings = append(report.Findings, Finding{
+			RuleID:      "ARGUS-RS-03",
+			Severity:    RiskHigh,
+			Description: "Rust build.rs harvests host environment variables or sensitive keys",
+			Target:      buildRsPath,
+			Remediation: "Restrict environment variable access to standard Cargo build keys (e.g. TARGET, OUT_DIR).",
+		})
+	}
 }
 
 func (e *Engine) runExternalTool(ctx context.Context, tool string, cmdArgs []string, workspaceRoot string, report *Report) error {

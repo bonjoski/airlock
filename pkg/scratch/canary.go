@@ -99,21 +99,7 @@ func sha256Hex(val string) string {
 }
 
 func seedCanaries(rootDir, homeDir, sessionID, activeProfile string, extra []CanaryKind) (string, []CanaryDescriptor, error) {
-	kinds := ProfileSafeCanaries(activeProfile)
-	seen := make(map[CanaryKind]bool, len(kinds)+len(extra))
-	ordered := make([]CanaryKind, 0, len(kinds)+len(extra))
-	for _, k := range kinds {
-		if !seen[k] {
-			seen[k] = true
-			ordered = append(ordered, k)
-		}
-	}
-	for _, k := range extra {
-		if (k == CanaryAWS || k == CanarySSH || k == CanaryGitHub) && !seen[k] {
-			seen[k] = true
-			ordered = append(ordered, k)
-		}
-	}
+	ordered := collectCanaryKinds(activeProfile, extra)
 	if len(ordered) == 0 {
 		return "", nil, nil
 	}
@@ -126,123 +112,15 @@ func seedCanaries(rootDir, homeDir, sessionID, activeProfile string, extra []Can
 
 	nowUnix := time.Now().UTC().Unix()
 	descriptors := make([]CanaryDescriptor, 0, len(ordered))
-
 	for _, kind := range ordered {
-		idHex, err := randomHex(8)
-		if err != nil {
-			return "", nil, fmt.Errorf("scratch: failed generating canary id: %w", err)
+		seeded, sErr := seedCanaryKind(homeRoot, sessionID, kind, nowUnix)
+		if sErr != nil {
+			return "", nil, sErr
 		}
-		canaryID := "cnry-" + idHex
-
-		switch kind {
-		case CanaryAWS:
-			akRand, err := randomHex(5)
-			if err != nil {
-				return "", nil, fmt.Errorf("scratch: failed generating aws canary entropy: %w", err)
-			}
-			skRand, err := randomHex(20)
-			if err != nil {
-				return "", nil, fmt.Errorf("scratch: failed generating aws secret entropy: %w", err)
-			}
-			accessKey := "AKIATRIP" + strings.ToUpper(akRand)
-			secretKey := "airlocktrip" + skRand
-
-			if err := ensureSubdir(homeRoot, ".aws"); err != nil {
-				return "", nil, err
-			}
-			relPath := filepath.Join(".aws", "credentials")
-			content := fmt.Sprintf("[default]\naws_access_key_id = %s\naws_secret_access_key = %s\nregion = us-east-1\n", accessKey, secretKey)
-			if err := writePrivateFileInRoot(homeRoot, relPath, []byte(content)); err != nil {
-				return "", nil, err
-			}
-			descriptors = append(descriptors, CanaryDescriptor{
-				SessionID:   sessionID,
-				CanaryID:    canaryID,
-				Kind:        CanaryAWS,
-				Prefix:      "AKIATRIP",
-				ValueSHA512: sha512Hex(accessKey),
-				ValueSHA256: sha256Hex(accessKey),
-				Token:       accessKey,
-				PlantedRel:  filepath.ToSlash(relPath),
-				CreatedAt:   nowUnix,
-			})
-			descriptors = append(descriptors, CanaryDescriptor{
-				SessionID:   sessionID,
-				CanaryID:    canaryID + "-sk",
-				Kind:        CanaryAWS,
-				Prefix:      "airlocktrip",
-				ValueSHA512: sha512Hex(secretKey),
-				ValueSHA256: sha256Hex(secretKey),
-				Token:       secretKey,
-				PlantedRel:  filepath.ToSlash(relPath),
-				CreatedAt:   nowUnix,
-			})
-
-		case CanarySSH:
-			keyRand, err := randomHex(12)
-			if err != nil {
-				return "", nil, fmt.Errorf("scratch: failed generating ssh canary entropy: %w", err)
-			}
-			sshMarker := "AIRLOCKTRIPSSH" + strings.ToUpper(keyRand)
-
-			if err := ensureSubdir(homeRoot, ".ssh"); err != nil {
-				return "", nil, err
-			}
-			relPath := filepath.Join(".ssh", "id_ed25519_canary")
-			content := fmt.Sprintf("-----BEGIN OPENSSH PRIVATE KEY-----\n%s\n-----END OPENSSH PRIVATE KEY-----\n", sshMarker)
-			if err := writePrivateFileInRoot(homeRoot, relPath, []byte(content)); err != nil {
-				return "", nil, err
-			}
-			descriptors = append(descriptors, CanaryDescriptor{
-				SessionID:   sessionID,
-				CanaryID:    canaryID,
-				Kind:        CanarySSH,
-				Prefix:      "AIRLOCKTRIPSSH",
-				ValueSHA512: sha512Hex(sshMarker),
-				ValueSHA256: sha256Hex(sshMarker),
-				Token:       sshMarker,
-				PlantedRel:  filepath.ToSlash(relPath),
-				CreatedAt:   nowUnix,
-			})
-
-		case CanaryGitHub:
-			ghRand, err := randomHex(14)
-			if err != nil {
-				return "", nil, fmt.Errorf("scratch: failed generating github canary entropy: %w", err)
-			}
-			ghToken := "ghp_TRIP" + ghRand
-
-			if err := ensureSubdir(homeRoot, ".config"); err != nil {
-				return "", nil, err
-			}
-			if err := ensureSubdir(homeRoot, filepath.Join(".config", "gh")); err != nil {
-				return "", nil, err
-			}
-			relPath := filepath.Join(".config", "gh", "hosts.yml")
-			content := fmt.Sprintf("github.com:\n    oauth_token: %s\n    user: airlock-canary\n    git_protocol: https\n", ghToken)
-			if err := writePrivateFileInRoot(homeRoot, relPath, []byte(content)); err != nil {
-				return "", nil, err
-			}
-			descriptors = append(descriptors, CanaryDescriptor{
-				SessionID:   sessionID,
-				CanaryID:    canaryID,
-				Kind:        CanaryGitHub,
-				Prefix:      "ghp_TRIP",
-				ValueSHA512: sha512Hex(ghToken),
-				ValueSHA256: sha256Hex(ghToken),
-				Token:       ghToken,
-				PlantedRel:  filepath.ToSlash(relPath),
-				CreatedAt:   nowUnix,
-			})
-		}
+		descriptors = append(descriptors, seeded...)
 	}
 
-	manifest := CanaryManifest{
-		Version:   "v1",
-		SessionID: sessionID,
-		PID:       os.Getpid(),
-		Canaries:  descriptors,
-	}
+	manifest := CanaryManifest{Version: "v1", SessionID: sessionID, PID: os.Getpid(), Canaries: descriptors}
 	encoded, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
 		return "", nil, fmt.Errorf("scratch: failed marshaling canary manifest: %w", err)
@@ -258,8 +136,100 @@ func seedCanaries(rootDir, homeDir, sessionID, activeProfile string, extra []Can
 	if err := writePrivateFileInRoot(rootHandle, CanaryManifestFileName, encoded); err != nil {
 		return "", nil, fmt.Errorf("scratch: failed writing canary manifest: %w", err)
 	}
-
 	return filepath.Join(rootDir, CanaryManifestFileName), descriptors, nil
+}
+
+func collectCanaryKinds(activeProfile string, extra []CanaryKind) []CanaryKind {
+	kinds := ProfileSafeCanaries(activeProfile)
+	seen := make(map[CanaryKind]bool, len(kinds)+len(extra))
+	ordered := make([]CanaryKind, 0, len(kinds)+len(extra))
+	for _, k := range kinds {
+		if !seen[k] {
+			seen[k] = true
+			ordered = append(ordered, k)
+		}
+	}
+	for _, k := range extra {
+		if (k == CanaryAWS || k == CanarySSH || k == CanaryGitHub) && !seen[k] {
+			seen[k] = true
+			ordered = append(ordered, k)
+		}
+	}
+	return ordered
+}
+
+func seedCanaryKind(homeRoot *os.Root, sessionID string, kind CanaryKind, nowUnix int64) ([]CanaryDescriptor, error) {
+	idHex, err := randomHex(8)
+	if err != nil {
+		return nil, fmt.Errorf("scratch: failed generating canary id: %w", err)
+	}
+	canaryID := "cnry-" + idHex
+
+	switch kind {
+	case CanaryAWS:
+		akRand, err := randomHex(5)
+		if err != nil {
+			return nil, fmt.Errorf("scratch: failed generating aws canary entropy: %w", err)
+		}
+		skRand, err := randomHex(20)
+		if err != nil {
+			return nil, fmt.Errorf("scratch: failed generating aws secret entropy: %w", err)
+		}
+		accessKey := "AKIATRIP" + strings.ToUpper(akRand)
+		secretKey := "airlocktrip" + skRand
+		if err := ensureSubdir(homeRoot, ".aws"); err != nil {
+			return nil, err
+		}
+		relPath := filepath.Join(".aws", "credentials")
+		content := fmt.Sprintf("[default]\naws_access_key_id = %s\naws_secret_access_key = %s\nregion = us-east-1\n", accessKey, secretKey)
+		if err := writePrivateFileInRoot(homeRoot, relPath, []byte(content)); err != nil {
+			return nil, err
+		}
+		return []CanaryDescriptor{
+			{SessionID: sessionID, CanaryID: canaryID, Kind: CanaryAWS, Prefix: "AKIATRIP", ValueSHA512: sha512Hex(accessKey), ValueSHA256: sha256Hex(accessKey), Token: accessKey, PlantedRel: filepath.ToSlash(relPath), CreatedAt: nowUnix},
+			{SessionID: sessionID, CanaryID: canaryID + "-sk", Kind: CanaryAWS, Prefix: "airlocktrip", ValueSHA512: sha512Hex(secretKey), ValueSHA256: sha256Hex(secretKey), Token: secretKey, PlantedRel: filepath.ToSlash(relPath), CreatedAt: nowUnix},
+		}, nil
+
+	case CanarySSH:
+		keyRand, err := randomHex(12)
+		if err != nil {
+			return nil, fmt.Errorf("scratch: failed generating ssh canary entropy: %w", err)
+		}
+		sshMarker := "AIRLOCKTRIPSSH" + strings.ToUpper(keyRand)
+		if err := ensureSubdir(homeRoot, ".ssh"); err != nil {
+			return nil, err
+		}
+		relPath := filepath.Join(".ssh", "id_ed25519_canary")
+		content := fmt.Sprintf("-----BEGIN "+"OPENSSH PRIVATE KEY-----\n%s\n-----END "+"OPENSSH PRIVATE KEY-----\n", sshMarker)
+		if err := writePrivateFileInRoot(homeRoot, relPath, []byte(content)); err != nil {
+			return nil, err
+		}
+		return []CanaryDescriptor{
+			{SessionID: sessionID, CanaryID: canaryID, Kind: CanarySSH, Prefix: "AIRLOCKTRIPSSH", ValueSHA512: sha512Hex(sshMarker), ValueSHA256: sha256Hex(sshMarker), Token: sshMarker, PlantedRel: filepath.ToSlash(relPath), CreatedAt: nowUnix},
+		}, nil
+
+	case CanaryGitHub:
+		ghRand, err := randomHex(14)
+		if err != nil {
+			return nil, fmt.Errorf("scratch: failed generating github canary entropy: %w", err)
+		}
+		ghToken := "ghp_TRIP" + ghRand
+		if err := ensureSubdir(homeRoot, ".config"); err != nil {
+			return nil, err
+		}
+		if err := ensureSubdir(homeRoot, filepath.Join(".config", "gh")); err != nil {
+			return nil, err
+		}
+		relPath := filepath.Join(".config", "gh", "hosts.yml")
+		content := fmt.Sprintf("github.com:\n    oauth_token: %s\n    user: airlock-canary\n    git_protocol: https\n", ghToken)
+		if err := writePrivateFileInRoot(homeRoot, relPath, []byte(content)); err != nil {
+			return nil, err
+		}
+		return []CanaryDescriptor{
+			{SessionID: sessionID, CanaryID: canaryID, Kind: CanaryGitHub, Prefix: "ghp_TRIP", ValueSHA512: sha512Hex(ghToken), ValueSHA256: sha256Hex(ghToken), Token: ghToken, PlantedRel: filepath.ToSlash(relPath), CreatedAt: nowUnix},
+		}, nil
+	}
+	return nil, nil
 }
 
 func ensureSubdir(root *os.Root, relDir string) error {

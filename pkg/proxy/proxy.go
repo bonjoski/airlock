@@ -3,15 +3,10 @@
 package proxy
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +15,6 @@ import (
 	"golang.org/x/sync/semaphore"
 
 	"github.com/bonjoski/airlock/pkg/audit"
-	"github.com/bonjoski/airlock/pkg/config"
 	"github.com/bonjoski/airlock/pkg/interactive"
 )
 
@@ -122,53 +116,18 @@ func NewWithOptions(opts Options) (*EgressProxy, error) {
 	if opts.Logger == nil {
 		opts.Logger = &audit.NopLogger{}
 	}
-
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, fmt.Errorf("proxy: failed to bind localhost listener: %w", err)
 	}
-
 	tcpAddr, ok := listener.Addr().(*net.TCPAddr)
 	if !ok {
 		_ = listener.Close()
 		return nil, fmt.Errorf("proxy: unexpected non-TCP listener address: %T", listener.Addr())
 	}
 
-	allowed := make(map[string]bool, len(DefaultAllowedRegistries)+len(opts.AllowedDomains))
-	var rules []string
-
-	for _, domain := range DefaultAllowedRegistries {
-		lower := strings.ToLower(domain)
-		allowed[lower] = true
-		rules = append(rules, lower)
-	}
-	for _, domain := range opts.AllowedDomains {
-		if trimmed := strings.ToLower(strings.TrimSpace(domain)); trimmed != "" {
-			allowed[trimmed] = true
-			rules = append(rules, trimmed)
-		}
-	}
-
-	maxConns := opts.MaxConns
-	if maxConns <= 0 {
-		maxConns = DefaultMaxProxyConns
-	}
-	maxDNS := opts.MaxDNSConcurrency
-	if maxDNS <= 0 {
-		maxDNS = DefaultMaxDNSConcurrency
-	}
-	readTimeout := opts.ReadTimeout
-	if readTimeout <= 0 {
-		readTimeout = DefaultProxyReadTimeout
-	}
-	writeTimeout := opts.WriteTimeout
-	if writeTimeout <= 0 {
-		writeTimeout = DefaultProxyWriteTimeout
-	}
-	tunnelIdleTimeout := opts.TunnelIdleTimeout
-	if tunnelIdleTimeout <= 0 {
-		tunnelIdleTimeout = DefaultTunnelIdleTimeout
-	}
+	allowed, rules := buildProxyDomainRules(opts.AllowedDomains)
+	maxConns, maxDNS, readTimeout, writeTimeout, tunnelIdleTimeout := normalizeProxyTimeouts(opts)
 
 	dnsServer, err := NewDNSServerWithOptions(DNSOptions{
 		AllowedDomains:          allowed,
@@ -185,17 +144,7 @@ func NewWithOptions(opts Options) (*EgressProxy, error) {
 		return nil, fmt.Errorf("proxy: failed to start dns forwarder: %w", err)
 	}
 
-	connectPorts := make(map[int]bool)
-	if len(opts.AllowedConnectPorts) == 0 {
-		connectPorts[443] = true
-	} else {
-		for _, cp := range opts.AllowedConnectPorts {
-			if cp > 0 && cp <= 65535 {
-				connectPorts[cp] = true
-			}
-		}
-	}
-
+	connectPorts := buildAllowedConnectPorts(opts.AllowedConnectPorts)
 	safeDialer := newSafeDialer(10*time.Second, opts.AllowPrivateIPsForTests)
 	transport := &http.Transport{
 		DialContext:           safeDialer.DialContext,
@@ -206,7 +155,6 @@ func NewWithOptions(opts Options) (*EgressProxy, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
-
 	p := &EgressProxy{
 		listener:            listener,
 		port:                tcpAddr.Port,
@@ -231,8 +179,62 @@ func NewWithOptions(opts Options) (*EgressProxy, error) {
 
 	p.wg.Add(1)
 	go p.serve()
-
 	return p, nil
+}
+
+func buildProxyDomainRules(extra []string) (map[string]bool, []string) {
+	allowed := make(map[string]bool, len(DefaultAllowedRegistries)+len(extra))
+	var rules []string
+	for _, domain := range DefaultAllowedRegistries {
+		lower := strings.ToLower(domain)
+		allowed[lower] = true
+		rules = append(rules, lower)
+	}
+	for _, domain := range extra {
+		if trimmed := strings.ToLower(strings.TrimSpace(domain)); trimmed != "" {
+			allowed[trimmed] = true
+			rules = append(rules, trimmed)
+		}
+	}
+	return allowed, rules
+}
+
+func normalizeProxyTimeouts(opts Options) (maxConns, maxDNS int, readTimeout, writeTimeout, tunnelIdleTimeout time.Duration) {
+	maxConns = opts.MaxConns
+	if maxConns <= 0 {
+		maxConns = DefaultMaxProxyConns
+	}
+	maxDNS = opts.MaxDNSConcurrency
+	if maxDNS <= 0 {
+		maxDNS = DefaultMaxDNSConcurrency
+	}
+	readTimeout = opts.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = DefaultProxyReadTimeout
+	}
+	writeTimeout = opts.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = DefaultProxyWriteTimeout
+	}
+	tunnelIdleTimeout = opts.TunnelIdleTimeout
+	if tunnelIdleTimeout <= 0 {
+		tunnelIdleTimeout = DefaultTunnelIdleTimeout
+	}
+	return maxConns, maxDNS, readTimeout, writeTimeout, tunnelIdleTimeout
+}
+
+func buildAllowedConnectPorts(ports []int) map[int]bool {
+	connectPorts := make(map[int]bool)
+	if len(ports) == 0 {
+		connectPorts[443] = true
+		return connectPorts
+	}
+	for _, cp := range ports {
+		if cp > 0 && cp <= 65535 {
+			connectPorts[cp] = true
+		}
+	}
+	return connectPorts
 }
 
 // Port returns the assigned localhost HTTP proxy port.
@@ -327,576 +329,3 @@ const (
 	maxProxyBodyBytes     = 64 * 1024 * 1024
 	maxCanaryBodyScanSize = 1 << 20 // 1 MiB bounded scan for plaintext HTTP canary tripwire
 )
-
-func (p *EgressProxy) handleConnection(client net.Conn) {
-	defer client.Close()
-	stopClose := context.AfterFunc(p.ctx, func() {
-		_ = client.Close()
-	})
-	defer stopClose()
-
-	_ = client.SetReadDeadline(time.Now().Add(p.readTimeout))
-	_ = client.SetWriteDeadline(time.Now().Add(p.writeTimeout))
-	hdrGuard := newBoundedHeaderReader(client, maxProxyHeaderBytes)
-	reader := bufio.NewReader(hdrGuard)
-	clientAddr := client.RemoteAddr().String()
-
-	req, err := http.ReadRequest(reader)
-	if err != nil {
-		return
-	}
-	hdrGuard.disable()
-
-	if req.Method == http.MethodConnect {
-		p.handleConnect(client, reader, req, clientAddr)
-		return
-	}
-
-	// Plain HTTP forwarding: parse and validate EVERY request on the connection (AIR-04)
-	p.handlePlainHTTP(client, reader, hdrGuard, req, clientAddr)
-}
-
-func (p *EgressProxy) writeRaw(client net.Conn, payload string) bool {
-	_ = client.SetWriteDeadline(time.Now().Add(p.writeTimeout))
-	_, err := client.Write([]byte(payload))
-	return err == nil
-}
-
-func (p *EgressProxy) handleConnect(client net.Conn, reader *bufio.Reader, req *http.Request, clientAddr string) {
-	rawTarget := req.Host
-	if rawTarget == "" && req.URL != nil {
-		rawTarget = req.URL.Host
-	}
-
-	host, port, err := splitHostPortDefault(rawTarget, 443)
-	if err != nil || host == "" {
-		p.writeRaw(client, "HTTP/1.1 400 Bad Request\r\n\r\n")
-		return
-	}
-
-	// Enforce allowed CONNECT ports (443 by default) (AIR-04)
-	if !p.allowedConnectPorts[port] {
-		_ = p.logger.LogNetwork(audit.NetworkRecord{
-			Protocol:   "https_connect",
-			Host:       host,
-			Port:       port,
-			Action:     "DENY",
-			Reason:     "connect_port_not_allowed",
-			ClientAddr: clientAddr,
-		})
-		p.writeRaw(client, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nBlocked by Airlock Sandbox: CONNECT port not permitted.\r\n")
-		return
-	}
-
-	// Plaintext CONNECT target/header Canary Tripwire Scan (RFC-2026-11-27-69):
-	if p.canaryMatcher != nil {
-		if matched, detail := p.scanHTTPRequestForCanary(req); matched {
-			_ = p.logger.LogNetwork(audit.NetworkRecord{
-				Protocol:   "https_connect",
-				Host:       "<redacted-canary-host>",
-				Port:       port,
-				Action:     "DENY",
-				Reason:     "canary_exfiltration_detected",
-				ClientAddr: clientAddr,
-			})
-			_ = p.logger.LogSecurity(audit.SecurityRecord{
-				Category: "CANARY_TRIPWIRE_TRIGGERED",
-				Details:  formatCanaryAuditDetails("https_connect", detail),
-			})
-			p.writeRaw(client, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked by Airlock Sandbox: Canary tripwire triggered.\r\n")
-			return
-		}
-	}
-
-	// Reject literal private/loopback/IMDS IP targets immediately (AIR-04)
-	if ip := net.ParseIP(host); ip != nil && !p.allowPrivateForTest {
-		if blocked, reason := IsBlockedEgressIP(ip); blocked {
-			_ = p.logger.LogNetwork(audit.NetworkRecord{
-				Protocol:   "https_connect",
-				Host:       host,
-				Port:       port,
-				Action:     "DENY",
-				Reason:     "blocked_ip_" + reason,
-				ClientAddr: clientAddr,
-			})
-			p.writeRaw(client, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nBlocked by Airlock Sandbox: Restricted target IP.\r\n")
-			return
-		}
-	}
-
-	// Verify target host against allowed domain whitelist & wildcard rules
-	if !p.isDomainAllowed(host) {
-		_ = p.logger.LogNetwork(audit.NetworkRecord{
-			Protocol:   "https_connect",
-			Host:       host,
-			Port:       port,
-			Action:     "DENY",
-			Reason:     "domain_not_whitelisted",
-			ClientAddr: clientAddr,
-		})
-		p.writeRaw(client, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nBlocked by Airlock Sandbox: Target domain not whitelisted.\r\n")
-		return
-	}
-
-	targetAddr := net.JoinHostPort(host, strconv.Itoa(port))
-	dialCtx, cancel := context.WithTimeout(p.ctx, 10*time.Second)
-	remote, err := p.dialer.DialContext(dialCtx, "tcp", targetAddr)
-	cancel()
-	if err != nil {
-		if errors.Is(err, errBlockedEgressIP) {
-			_ = p.logger.LogNetwork(audit.NetworkRecord{
-				Protocol:   "https_connect",
-				Host:       host,
-				Port:       port,
-				Action:     "DENY",
-				Reason:     "dns_rebinding_or_restricted_ip",
-				ClientAddr: clientAddr,
-			})
-			p.writeRaw(client, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nBlocked by Airlock Sandbox: Target resolved to restricted IP.\r\n")
-			return
-		}
-		p.writeRaw(client, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
-		return
-	}
-	defer remote.Close()
-	stopRemoteClose := context.AfterFunc(p.ctx, func() {
-		_ = remote.Close()
-	})
-	defer stopRemoteClose()
-
-	// 200 Connection Established
-	if !p.writeRaw(client, "HTTP/1.1 200 Connection Established\r\n\r\n") {
-		return
-	}
-
-	// Peek TLS ClientHello SNI and verify it matches the authorized CONNECT host (AIR-04)
-	sni, helloBytes, err := peekTLSClientHelloSNI(client, reader, p.readTimeout)
-	if err != nil {
-		_ = p.logger.LogNetwork(audit.NetworkRecord{
-			Protocol:   "https_connect",
-			Host:       host,
-			Port:       port,
-			Action:     "DENY",
-			Reason:     "invalid_tls_clienthello",
-			ClientAddr: clientAddr,
-		})
-		return
-	}
-
-	isLiteralIP := net.ParseIP(host) != nil
-	if (!isLiteralIP && !strings.EqualFold(sni, host)) || (isLiteralIP && sni != "" && !strings.EqualFold(sni, host)) {
-		_ = p.logger.LogNetwork(audit.NetworkRecord{
-			Protocol:   "https_connect",
-			Host:       host,
-			Port:       port,
-			Action:     "DENY",
-			Reason:     "tls_sni_mismatch",
-			ClientAddr: clientAddr,
-		})
-		return
-	}
-
-	_ = p.logger.LogNetwork(audit.NetworkRecord{
-		Protocol:   "https_connect",
-		Host:       host,
-		Port:       port,
-		Action:     "ALLOW",
-		Reason:     "whitelisted_domain",
-		ClientAddr: clientAddr,
-	})
-
-	// Maintain bounded idle deadlines on the tunnel (never clear deadlines indefinitely).
-	_ = client.SetReadDeadline(time.Now().Add(p.tunnelIdleTimeout))
-	_ = remote.SetWriteDeadline(time.Now().Add(p.writeTimeout))
-	if len(helloBytes) > 0 {
-		if _, err := remote.Write(helloBytes); err != nil {
-			return
-		}
-	}
-
-	p.pipe(client, remote, reader)
-}
-
-func (p *EgressProxy) handlePlainHTTP(client net.Conn, reader *bufio.Reader, hdrGuard *boundedHeaderReader, firstReq *http.Request, clientAddr string) {
-	req := firstReq
-	for {
-		if req.Body != nil {
-			req.Body = http.MaxBytesReader(nil, req.Body, maxProxyBodyBytes)
-		}
-
-		if !p.forwardSingleHTTPRequest(client, req, clientAddr) {
-			return
-		}
-		if req.Close {
-			return
-		}
-
-		// Parse the next Keep-Alive HTTP request independently so Host smuggling is impossible (AIR-04)
-		_ = client.SetReadDeadline(time.Now().Add(p.readTimeout))
-		_ = client.SetWriteDeadline(time.Now().Add(p.writeTimeout))
-		hdrGuard.reset()
-		nextReq, err := http.ReadRequest(reader)
-		hdrGuard.disable()
-		if err != nil {
-			return
-		}
-		req = nextReq
-	}
-}
-
-func (p *EgressProxy) forwardSingleHTTPRequest(client net.Conn, req *http.Request, clientAddr string) bool {
-	if req.URL == nil {
-		p.writeRaw(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-		return false
-	}
-	if req.URL.Scheme != "" && !strings.EqualFold(req.URL.Scheme, "http") {
-		p.writeRaw(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-		return false
-	}
-
-	rawURLHost := strings.TrimSpace(req.URL.Host)
-	rawHdrHost := strings.TrimSpace(req.Host)
-	if rawURLHost == "" && rawHdrHost == "" {
-		p.writeRaw(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-		return false
-	}
-
-	var host string
-	var port int
-	if rawURLHost != "" {
-		h, pt, err := splitHostPortDefault(rawURLHost, 80)
-		if err != nil {
-			p.writeRaw(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-			return false
-		}
-		host, port = h, pt
-	}
-	if rawHdrHost != "" {
-		hdrH, hdrPt, err := splitHostPortDefault(rawHdrHost, 80)
-		if err != nil {
-			p.writeRaw(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-			return false
-		}
-		// Reject mismatched absolute-URI host vs Host header smuggling (AIR-04)
-		if host != "" && (!strings.EqualFold(host, hdrH) || port != hdrPt) {
-			p.writeRaw(client, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-			return false
-		}
-		host, port = hdrH, hdrPt
-	}
-
-	// Plaintext HTTP Canary Tripwire Scan (RFC-2026-11-27-69):
-	// Scan URL, Host, headers, and bounded request body (up to 1 MiB) before allowlist or forwarding.
-	if p.canaryMatcher != nil {
-		if matched, detail := p.scanHTTPRequestForCanary(req); matched {
-			_ = p.logger.LogNetwork(audit.NetworkRecord{
-				Protocol:   "http_plain",
-				Host:       "<redacted-canary-host>",
-				Port:       port,
-				Action:     "DENY",
-				Reason:     "canary_exfiltration_detected",
-				ClientAddr: clientAddr,
-			})
-			_ = p.logger.LogSecurity(audit.SecurityRecord{
-				Category: "CANARY_TRIPWIRE_TRIGGERED",
-				Details:  formatCanaryAuditDetails("http_plain", detail),
-			})
-			p.writeRaw(client, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked by Airlock Sandbox: Canary tripwire triggered.\r\n")
-			return false
-		}
-	}
-
-	if ip := net.ParseIP(host); ip != nil && !p.allowPrivateForTest {
-		if blocked, reason := IsBlockedEgressIP(ip); blocked {
-			_ = p.logger.LogNetwork(audit.NetworkRecord{
-				Protocol:   "http_plain",
-				Host:       host,
-				Port:       port,
-				Action:     "DENY",
-				Reason:     "blocked_ip_" + reason,
-				ClientAddr: clientAddr,
-			})
-			p.writeRaw(client, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked by Airlock Sandbox: Restricted target IP.\r\n")
-			return false
-		}
-	}
-
-	if !p.isDomainAllowed(host) {
-		_ = p.logger.LogNetwork(audit.NetworkRecord{
-			Protocol:   "http_plain",
-			Host:       host,
-			Port:       port,
-			Action:     "DENY",
-			Reason:     "domain_not_whitelisted",
-			ClientAddr: clientAddr,
-		})
-		p.writeRaw(client, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked by Airlock Sandbox: Target domain not whitelisted.\r\n")
-		return false
-	}
-
-	targetHostPort := net.JoinHostPort(host, strconv.Itoa(port))
-	reqCtx, reqCancel := context.WithCancel(p.ctx)
-	outReq := req.Clone(reqCtx)
-	outReq.RequestURI = ""
-	outReq.URL.Scheme = "http"
-	outReq.URL.Host = targetHostPort
-	outReq.Host = targetHostPort
-	outReq.Header.Del("Proxy-Connection")
-	outReq.Header.Del("Proxy-Authorization")
-
-	resp, err := p.httpTransport.RoundTrip(outReq)
-	if err != nil {
-		reqCancel()
-		if errors.Is(err, errBlockedEgressIP) {
-			_ = p.logger.LogNetwork(audit.NetworkRecord{
-				Protocol:   "http_plain",
-				Host:       host,
-				Port:       port,
-				Action:     "DENY",
-				Reason:     "dns_rebinding_or_restricted_ip",
-				ClientAddr: clientAddr,
-			})
-			p.writeRaw(client, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked by Airlock Sandbox: Target resolved to restricted IP.\r\n")
-			return false
-		}
-		p.writeRaw(client, "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-		return false
-	}
-	guardedBody := newIdleTimeoutReadCloser(resp.Body, p.readTimeout, reqCancel)
-	resp.Body = guardedBody
-	defer func() {
-		_ = guardedBody.Close()
-		reqCancel()
-	}()
-
-	_ = p.logger.LogNetwork(audit.NetworkRecord{
-		Protocol:   "http_plain",
-		Host:       host,
-		Port:       port,
-		Action:     "ALLOW",
-		Reason:     "whitelisted_domain",
-		ClientAddr: clientAddr,
-	})
-
-	_ = client.SetWriteDeadline(time.Now().Add(p.writeTimeout))
-	if err := resp.Write(client); err != nil {
-		return false
-	}
-	return !resp.Close
-}
-
-// idleTimeoutReadCloser cancels the upstream request context if no body bytes
-// arrive within timeout, preventing stalled upstream responses from pinning
-// proxy semaphore slots indefinitely.
-type idleTimeoutReadCloser struct {
-	rc      io.ReadCloser
-	timeout time.Duration
-	mu      sync.Mutex
-	timer   *time.Timer
-	closed  bool
-}
-
-func newIdleTimeoutReadCloser(rc io.ReadCloser, timeout time.Duration, cancel context.CancelFunc) *idleTimeoutReadCloser {
-	r := &idleTimeoutReadCloser{
-		rc:      rc,
-		timeout: timeout,
-	}
-	if timeout > 0 && cancel != nil {
-		r.timer = time.AfterFunc(timeout, cancel)
-	}
-	return r
-}
-
-func (r *idleTimeoutReadCloser) Read(p []byte) (int, error) {
-	r.mu.Lock()
-	if r.timer != nil && !r.closed {
-		r.timer.Reset(r.timeout)
-	}
-	r.mu.Unlock()
-	n, err := r.rc.Read(p)
-	if n > 0 {
-		r.mu.Lock()
-		if r.timer != nil && !r.closed {
-			r.timer.Reset(r.timeout)
-		}
-		r.mu.Unlock()
-	}
-	return n, err
-}
-
-func (r *idleTimeoutReadCloser) Close() error {
-	r.mu.Lock()
-	r.closed = true
-	if r.timer != nil {
-		r.timer.Stop()
-	}
-	r.mu.Unlock()
-	return r.rc.Close()
-}
-
-func copyWithIdleDeadline(dst net.Conn, src io.Reader, srcConn net.Conn, idleTimeout time.Duration, lastActivity *atomic.Int64) {
-	buf := make([]byte, 32*1024)
-	deadlineDur := idleTimeout
-	for {
-		_ = srcConn.SetReadDeadline(time.Now().Add(deadlineDur))
-		n, err := src.Read(buf)
-		if n > 0 {
-			lastActivity.Store(time.Now().UnixNano())
-			_ = dst.SetWriteDeadline(time.Now().Add(idleTimeout))
-			if _, wErr := dst.Write(buf[:n]); wErr != nil {
-				return
-			}
-			lastActivity.Store(time.Now().UnixNano())
-			deadlineDur = idleTimeout
-		}
-		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
-				remaining := idleTimeout - time.Since(time.Unix(0, lastActivity.Load()))
-				if remaining > 0 {
-					deadlineDur = remaining
-					continue
-				}
-			}
-			return
-		}
-	}
-}
-
-func (p *EgressProxy) pipe(client, remote net.Conn, reader *bufio.Reader) {
-	var lastActivity atomic.Int64
-	lastActivity.Store(time.Now().UnixNano())
-
-	var pipeWg sync.WaitGroup
-	pipeWg.Add(2)
-
-	go func() {
-		defer pipeWg.Done()
-		copyWithIdleDeadline(remote, reader, client, p.tunnelIdleTimeout, &lastActivity)
-		if tc, ok := remote.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-
-	go func() {
-		defer pipeWg.Done()
-		copyWithIdleDeadline(client, remote, remote, p.tunnelIdleTimeout, &lastActivity)
-		if tc, ok := client.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-
-	pipeWg.Wait()
-}
-
-func (p *EgressProxy) isDomainAllowed(host string) bool {
-	hostLower := strings.ToLower(strings.TrimSuffix(host, "."))
-
-	p.domainMu.RLock()
-	if p.allowedDomains[hostLower] {
-		p.domainMu.RUnlock()
-		return true
-	}
-
-	for _, rule := range p.domainRules {
-		if config.MatchDomain(rule, hostLower) {
-			p.domainMu.RUnlock()
-			return true
-		}
-	}
-	p.domainMu.RUnlock()
-
-	// Dynamic capability grant prompt
-	if p.promptHandler != nil {
-		grant := p.promptHandler(hostLower)
-		switch grant {
-		case interactive.GrantOnce:
-			return true
-		case interactive.GrantSession:
-			p.domainMu.Lock()
-			p.allowedDomains[hostLower] = true
-			p.domainRules = append(p.domainRules, hostLower)
-			if p.dnsServer != nil {
-				p.dnsServer.AddAllowedDomain(hostLower)
-			}
-			p.domainMu.Unlock()
-			return true
-		case interactive.GrantPersist:
-			p.domainMu.Lock()
-			p.allowedDomains[hostLower] = true
-			p.domainRules = append(p.domainRules, hostLower)
-			if p.dnsServer != nil {
-				p.dnsServer.AddAllowedDomain(hostLower)
-			}
-			p.domainMu.Unlock()
-			if p.configPath != "" {
-				_ = config.AppendAllowedDomain(p.configPath, hostLower)
-			}
-			return true
-		}
-	}
-
-	return false
-}
-
-func matchCanaryWithDetail(matcher CanaryMatcher, payload []byte) (bool, CanaryMatchDetail) {
-	if matcher == nil || len(payload) == 0 {
-		return false, CanaryMatchDetail{}
-	}
-	if detailed, ok := matcher.(*SessionCanaryMatcher); ok {
-		detail, matched := detailed.MatchDetail(payload)
-		return matched, detail
-	}
-	if matched, canaryID, kind := matcher.Match(payload); matched {
-		return true, CanaryMatchDetail{
-			CanaryID: canaryID,
-			Kind:     kind,
-		}
-	}
-	return false, CanaryMatchDetail{}
-}
-
-func formatCanaryAuditDetails(vector string, d CanaryMatchDetail) string {
-	return fmt.Sprintf("vector=%s canary_id=%s kind=%s session_id=%s value_sha512=%s encoding=%s",
-		vector, d.CanaryID, d.Kind, d.SessionID, d.ValueSHA512, d.Encoding)
-}
-
-func (p *EgressProxy) scanHTTPRequestForCanary(req *http.Request) (bool, CanaryMatchDetail) {
-	if req.URL != nil {
-		if ok, d := matchCanaryWithDetail(p.canaryMatcher, []byte(req.URL.String())); ok {
-			return true, d
-		}
-	}
-	if req.Host != "" {
-		if ok, d := matchCanaryWithDetail(p.canaryMatcher, []byte(req.Host)); ok {
-			return true, d
-		}
-	}
-	for k, vals := range req.Header {
-		if ok, d := matchCanaryWithDetail(p.canaryMatcher, []byte(k)); ok {
-			return true, d
-		}
-		for _, v := range vals {
-			if ok, d := matchCanaryWithDetail(p.canaryMatcher, []byte(v)); ok {
-				return true, d
-			}
-		}
-	}
-	if req.Body != nil {
-		origBody := req.Body
-		sample, err := io.ReadAll(io.LimitReader(origBody, maxCanaryBodyScanSize))
-		req.Body = struct {
-			io.Reader
-			io.Closer
-		}{
-			Reader: io.MultiReader(bytes.NewReader(sample), origBody),
-			Closer: origBody,
-		}
-		if err == nil && len(sample) > 0 {
-			if ok, d := matchCanaryWithDetail(p.canaryMatcher, sample); ok {
-				return true, d
-			}
-		}
-	}
-	return false, CanaryMatchDetail{}
-}

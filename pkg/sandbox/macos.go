@@ -49,76 +49,17 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	if len(cmdArgs) == 0 {
 		return 1, errors.New("sandbox: no command specified for execution")
 	}
-
-	// 0. Archive Extraction & Zip-Slip Confinement Gate (GHSA-qh76-45cr-8xrc)
 	if err := ValidateArchiveCommandConfinement(m.opts.WorkspaceRoot, m.opts.WorkingDir, cmdArgs); err != nil {
 		return 1, err
 	}
-
-	// 1. Pre-Execution Static Analysis (Argus / vetpkg) — ALWAYS enforced, even when nested (AIR-03)
-	inspector := m.opts.Inspector
-	if inspector == nil && m.opts.VetEnabled {
-		inspector = vet.NewEngine(vet.Config{
-			StrictMode:   m.opts.VetStrict,
-			ExternalTool: m.opts.VetTool,
-			IgnoredRules: m.opts.IgnoredVetRules,
-			Logger:       m.opts.AuditLogger,
-		})
+	if err := m.runMacOSPreExecVet(ctx, cmdArgs); err != nil {
+		return 1, err
 	}
-	if inspector != nil {
-		report, err := inspector.Inspect(ctx, cmdArgs, m.opts.WorkspaceRoot)
-		if err == nil && report != nil {
-			for _, f := range report.Findings {
-				fmt.Fprintf(m.resolveStderr(), "airlock [argus]: [%s] %s: %s\n", f.Severity, f.RuleID, f.Description)
-			}
-			if report.BlockExecution {
-				return 1, fmt.Errorf("sandbox: execution blocked by Argus static analysis policy (risk: %s)", report.MaxRisk)
-			}
-		}
+	if code, handled, err := m.tryMacOSNestedExecute(ctx, cmdArgs); handled {
+		return code, err
 	}
 
-	// 2. Kernel-Verified Recursive Sandbox Detection (V-14 / AIR-03)
-	// Never trust caller-supplied __AIRLOCK_ACTIVE=1 unless active kernel Seatbelt confinement is verified.
-	if os.Getenv("__AIRLOCK_ACTIVE") == "1" {
-		if isKernelSandboxed() {
-			if m.opts.Airgap || strings.EqualFold(m.opts.Profile, "airgap") {
-				return 1, errors.New("sandbox: cannot enforce --airgap inside an already-active nested sandbox session")
-			}
-			nestedEnv := env.BuildCleanEnvironment(env.Config{
-				VirtualHome:        os.Getenv("HOME"),
-				ScratchDir:         os.Getenv("TMPDIR"),
-				ProxyURL:           os.Getenv("HTTP_PROXY"),
-				DNSResolverAddress: os.Getenv("AIRLOCK_DNS"),
-				KeepEnv:            m.opts.KeepEnv,
-				DenyEnv:            m.opts.DenyEnv,
-			}, os.Environ())
-
-			cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...)
-			if m.opts.WorkingDir != "" {
-				cmd.Dir = m.opts.WorkingDir
-			} else {
-				cmd.Dir = m.opts.WorkspaceRoot
-			}
-			cmd.Env = nestedEnv
-			cmd.Stdin = m.resolveStdin()
-			cmd.Stdout = m.resolveStdout()
-			cmd.Stderr = m.resolveStderr()
-			if err := cmd.Run(); err != nil {
-				var exitErr *exec.ExitError
-				if errors.As(err, &exitErr) {
-					return exitErr.ExitCode(), nil
-				}
-				return 1, err
-			}
-			return 0, nil
-		}
-		fmt.Fprintf(m.resolveStderr(), "airlock: warning: ignoring unverified __AIRLOCK_ACTIVE=1 in unconfined process\n")
-	}
-
-	// 3. Orphan Scavenger (V-11: Prevents disk space leaks from crashes or SIGKILL)
 	_, _ = scratch.ScavengeOrphans(m.opts.ScratchBase, 24*time.Hour)
-
-	// 4. Ephemeral Scratch Space Allocation (V-11: Cryptographic mkdtemp, 0700 perm, advisory flock, optional canaries)
 	sc, err := scratch.NewWithOptions(scratch.Options{
 		BaseDir:           m.opts.ScratchBase,
 		EnableHoneytokens: m.opts.EnableHoneytokens,
@@ -128,29 +69,125 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	if err != nil {
 		return 1, fmt.Errorf("sandbox: failed to provision ephemeral scratch directory: %w", err)
 	}
-	defer func() {
-		_ = sc.Cleanup()
-	}()
+	defer func() { _ = sc.Cleanup() }()
 
 	var canaryMatcher proxy.CanaryMatcher
 	if m.opts.EnableHoneytokens && len(sc.Canaries()) > 0 {
 		canaryMatcher = proxy.NewSessionCanaryMatcher(sc.Canaries())
 	}
 
-	// 4. Start Egress Proxy (unless in airgap mode, direct network mode, mcp wrapper, skill-install, or untrusted-agent keyless/airgap mode)
-	var prx proxy.Proxy
+	uaCfg, effectiveAirgap, effectiveAllowDirectNet, proxyPort, proxyURL, dnsAddr, closeProxy, err := m.configureMacOSNetwork(canaryMatcher) //nolint:contextcheck // proxy manages its own lifecycle context
+	defer closeProxy()
+	if err != nil {
+		return 1, err
+	}
+
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return 1, fmt.Errorf("sandbox: failed to resolve user home directory: %w", err)
+	}
+
+	profileStr, isUntrustedOrSkill, err := m.buildMacOSSeatbeltProfile(sc, homeDir, uaCfg, effectiveAirgap, effectiveAllowDirectNet, proxyPort)
+	if err != nil {
+		return 1, err
+	}
+
+	sanitizedEnv, cleanLeases, err := m.buildMacOSExecEnv(ctx, sc, proxyURL, dnsAddr, uaCfg, isUntrustedOrSkill)
+	defer cleanLeases()
+	if err != nil {
+		return 1, err
+	}
+
+	exitCode, err := m.runMacOSSandboxExec(ctx, homeDir, sc.Root(), profileStr, cmdArgs, sanitizedEnv)
+	if err != nil {
+		return exitCode, err
+	}
+	if exitCode == 0 {
+		if syncErr := m.cacheMgr.SyncBack(sc.CacheStagingDir(), homeDir); syncErr != nil {
+			_, _ = fmt.Fprintf(m.resolveStderr(), "airlock: warning: failed to sync staging cache: %v\n", syncErr)
+		}
+	}
+	return exitCode, nil
+}
+
+func (m *MacOSEngine) runMacOSPreExecVet(ctx context.Context, cmdArgs []string) error {
+	inspector := m.opts.Inspector
+	if inspector == nil && m.opts.VetEnabled {
+		inspector = vet.NewEngine(vet.Config{
+			StrictMode:   m.opts.VetStrict,
+			ExternalTool: m.opts.VetTool,
+			IgnoredRules: m.opts.IgnoredVetRules,
+			Logger:       m.opts.AuditLogger,
+		})
+	}
+	if inspector == nil {
+		return nil
+	}
+	report, err := inspector.Inspect(ctx, cmdArgs, m.opts.WorkspaceRoot)
+	if err == nil && report != nil {
+		for _, f := range report.Findings {
+			_, _ = fmt.Fprintf(m.resolveStderr(), "airlock [argus]: [%s] %s: %s\n", f.Severity, f.RuleID, f.Description)
+		}
+		if report.BlockExecution {
+			return fmt.Errorf("sandbox: execution blocked by Argus static analysis policy (risk: %s)", report.MaxRisk)
+		}
+	}
+	return nil
+}
+
+func (m *MacOSEngine) tryMacOSNestedExecute(ctx context.Context, cmdArgs []string) (int, bool, error) {
+	if os.Getenv("__AIRLOCK_ACTIVE") != "1" {
+		return 0, false, nil
+	}
+	if !isKernelSandboxed() { //nolint:contextcheck // isKernelSandboxed probes process-level confinement
+		_, _ = fmt.Fprintf(m.resolveStderr(), "airlock: warning: ignoring unverified __AIRLOCK_ACTIVE=1 in unconfined process\n")
+		return 0, false, nil
+	}
+	if m.opts.Airgap || strings.EqualFold(m.opts.Profile, "airgap") {
+		return 1, true, errors.New("sandbox: cannot enforce --airgap inside an already-active nested sandbox session")
+	}
+	nestedEnv := env.BuildCleanEnvironment(env.Config{
+		VirtualHome:        os.Getenv("HOME"),
+		ScratchDir:         os.Getenv("TMPDIR"),
+		ProxyURL:           os.Getenv("HTTP_PROXY"),
+		DNSResolverAddress: os.Getenv("AIRLOCK_DNS"),
+		KeepEnv:            m.opts.KeepEnv,
+		DenyEnv:            m.opts.DenyEnv,
+	}, os.Environ())
+
+	cmd := exec.CommandContext(ctx, cmdArgs[0], cmdArgs[1:]...) //nolint:gosec // executes confined command via sandbox-exec
+	if m.opts.WorkingDir != "" {
+		cmd.Dir = m.opts.WorkingDir
+	} else {
+		cmd.Dir = m.opts.WorkspaceRoot
+	}
+	cmd.Env = nestedEnv
+	cmd.Stdin = m.resolveStdin()
+	cmd.Stdout = m.resolveStdout()
+	cmd.Stderr = m.resolveStderr()
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), true, nil
+		}
+		return 1, true, err
+	}
+	return 0, true, nil
+}
+
+func (m *MacOSEngine) configureMacOSNetwork(canaryMatcher proxy.CanaryMatcher) (uaCfg profile.UntrustedAgentConfig, effectiveAirgap, effectiveAllowDirectNet bool, proxyPort int, proxyURL, dnsAddr string, cleanup func(), err error) {
+	cleanup = func() {}
 	isMCP := strings.EqualFold(m.opts.Profile, "mcp") || strings.EqualFold(m.opts.Profile, "mcp-wrap") || strings.EqualFold(m.opts.Profile, "mcp_wrap")
 	isUntrustedAgent := config.IsUntrustedAgentProfile(m.opts.Profile)
 	isSkillInstall := config.IsSkillInstallProfile(m.opts.Profile)
-	isUntrustedOrSkill := isUntrustedAgent || isSkillInstall
 
-	var uaCfg profile.UntrustedAgentConfig
-	effectiveAirgap := m.opts.Airgap
-	effectiveAllowDirectNet := m.opts.AllowDirectNet
+	effectiveAirgap = m.opts.Airgap
+	effectiveAllowDirectNet = m.opts.AllowDirectNet
 	effectiveAllowedDomains := m.opts.AllowedDomains
+
 	if isSkillInstall {
 		if len(m.opts.AllowEgressHosts) > 0 || strings.TrimSpace(m.opts.KeylessProxyAddr) != "" || len(m.opts.AllowedDomains) > 0 || m.opts.AllowDirectNet {
-			return 1, errors.New("skill-install: network egress, proxies, and allowed domains are forbidden (egress-blocked profile)")
+			return uaCfg, false, false, 0, "", "", cleanup, errors.New("skill-install: network egress, proxies, and allowed domains are forbidden (egress-blocked profile)")
 		}
 		uaCfg = profile.UntrustedAgentConfig{WorkDir: m.opts.WorkspaceRoot}
 		effectiveAirgap = true
@@ -164,62 +201,45 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		}
 		if len(uaCfg.AllowEgressHosts) > 0 {
 			if err := profile.ValidateEgressAllowlist(uaCfg.AllowEgressHosts); err != nil {
-				return 1, err
+				return uaCfg, false, false, 0, "", "", cleanup, err
 			}
 			effectiveAllowedDomains = uaCfg.AllowEgressHosts
 		}
 		if uaCfg.KeylessProxyAddr != "" {
 			if _, err := profile.ValidateKeylessProxyAddr(uaCfg.KeylessProxyAddr); err != nil {
-				return 1, err
+				return uaCfg, false, false, 0, "", "", cleanup, err
 			}
 		}
 		effectiveAllowDirectNet = false
-		if len(uaCfg.AllowEgressHosts) == 0 && uaCfg.KeylessProxyAddr == "" {
-			effectiveAirgap = true
-		} else {
-			effectiveAirgap = false
-		}
+		effectiveAirgap = len(uaCfg.AllowEgressHosts) == 0 && uaCfg.KeylessProxyAddr == ""
 	}
 
 	needBuiltInProxy := !effectiveAirgap && !effectiveAllowDirectNet && !isMCP && !isSkillInstall
 	if isUntrustedAgent && uaCfg.KeylessProxyAddr != "" && len(uaCfg.AllowEgressHosts) == 0 {
 		needBuiltInProxy = false
 	}
-
-	if needBuiltInProxy {
-		p, err := proxy.NewWithOptions(proxy.Options{
-			AllowedDomains: effectiveAllowedDomains,
-			Logger:         m.opts.AuditLogger,
-			PromptHandler:  m.opts.PromptHandler,
-			ConfigPath:     m.opts.ConfigPath,
-			CanaryMatcher:  canaryMatcher,
-		})
-		if err != nil {
-			return 1, fmt.Errorf("sandbox: failed to start egress proxy: %w", err)
-		}
-		prx = p
-		defer func() {
-			_ = prx.Close()
-		}()
+	if !needBuiltInProxy {
+		return uaCfg, effectiveAirgap, effectiveAllowDirectNet, 0, "", "", cleanup, nil
 	}
 
-	proxyPort := 0
-	proxyURL := ""
-	dnsAddr := ""
-	if prx != nil {
-		proxyPort = prx.Port()
-		proxyURL = prx.URL()
-		if dp := prx.DNSPort(); dp > 0 {
-			dnsAddr = fmt.Sprintf("127.0.0.1:%d", dp)
-		}
-	}
-
-	// 5. Generate Hardened Seatbelt Scheme Profile
-	homeDir, err := os.UserHomeDir()
+	prx, err := proxy.NewWithOptions(proxy.Options{ //nolint:contextcheck // proxy.NewWithOptions manages its own lifecycle context
+		AllowedDomains: effectiveAllowedDomains,
+		Logger:         m.opts.AuditLogger,
+		PromptHandler:  m.opts.PromptHandler,
+		ConfigPath:     m.opts.ConfigPath,
+		CanaryMatcher:  canaryMatcher,
+	})
 	if err != nil {
-		return 1, fmt.Errorf("sandbox: failed to resolve user home directory: %w", err)
+		return uaCfg, false, false, 0, "", "", cleanup, fmt.Errorf("sandbox: failed to start egress proxy: %w", err)
 	}
+	if dp := prx.DNSPort(); dp > 0 {
+		dnsAddr = fmt.Sprintf("127.0.0.1:%d", dp)
+	}
+	return uaCfg, effectiveAirgap, effectiveAllowDirectNet, prx.Port(), prx.URL(), dnsAddr, func() { _ = prx.Close() }, nil
+}
 
+func (m *MacOSEngine) buildMacOSSeatbeltProfile(sc scratch.Manager, homeDir string, uaCfg profile.UntrustedAgentConfig, effectiveAirgap, effectiveAllowDirectNet bool, proxyPort int) (string, bool, error) {
+	isUntrustedOrSkill := config.IsUntrustedOrSkillInstallProfile(m.opts.Profile)
 	antiLoopback := m.opts.AntiLoopback
 	if m.opts.Profile == "anti-loopback" || m.opts.Profile == "anti_loopback" ||
 		m.opts.Profile == "dev-agent" || m.opts.Profile == "dev_agent" ||
@@ -231,14 +251,14 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 
 	extraAllowRead, err := config.ResolveWorkspaceRelativePaths(m.opts.WorkspaceRoot, m.opts.ExtraAllowRead)
 	if err != nil {
-		return 1, fmt.Errorf("sandbox: failed to resolve extra read paths: %w", err)
+		return "", false, fmt.Errorf("sandbox: failed to resolve extra read paths: %w", err)
 	}
 	if m.opts.CacheDir != "" {
 		extraAllowRead = append(extraAllowRead, m.opts.CacheDir)
 	}
 	extraAllowWrite, err := config.ResolveWorkspaceRelativePaths(m.opts.WorkspaceRoot, m.opts.ExtraAllowWrite)
 	if err != nil {
-		return 1, fmt.Errorf("sandbox: failed to resolve extra write paths: %w", err)
+		return "", false, fmt.Errorf("sandbox: failed to resolve extra write paths: %w", err)
 	}
 
 	seatbeltParams := seatbelt.Params{
@@ -278,11 +298,19 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		profileStr, err = m.generator.Generate(seatbeltParams)
 	}
 	if err != nil {
-		return 1, fmt.Errorf("sandbox: failed to synthesize Seatbelt profile: %w", err)
+		return "", false, fmt.Errorf("sandbox: failed to synthesize Seatbelt profile: %w", err)
 	}
+	return profileStr, isUntrustedOrSkill, nil
+}
 
-	// 6. Sanitize Environment (V-07: Strict POSIX allowlist, clean PATH, virtual paths)
-	envConfig := env.Config{
+func (m *MacOSEngine) buildMacOSExecEnv(ctx context.Context, sc scratch.Manager, proxyURL, dnsAddr string, uaCfg profile.UntrustedAgentConfig, isUntrustedOrSkill bool) ([]string, func(), error) {
+	var cleanups []func()
+	cleanupAll := func() {
+		for _, fn := range cleanups {
+			fn()
+		}
+	}
+	sanitizedEnv := env.NewSanitizer(env.Config{
 		VirtualHome:        sc.HomeDir(),
 		ScratchDir:         sc.TmpDir(),
 		StagingCache:       sc.CacheStagingDir(),
@@ -290,34 +318,31 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 		DNSResolverAddress: dnsAddr,
 		KeepEnv:            m.opts.KeepEnv,
 		DenyEnv:            m.opts.DenyEnv,
-	}
+	}).Sanitize(os.Environ())
 
-	sanitizer := env.NewSanitizer(envConfig)
-	sanitizedEnv := sanitizer.Sanitize(os.Environ())
 	if isUntrustedOrSkill {
+		var err error
 		sanitizedEnv, err = profile.BuildUntrustedAgentEnv(sanitizedEnv, uaCfg)
 		if err != nil {
-			return 1, fmt.Errorf("sandbox: failed to build %s environment: %w", m.opts.Profile, err)
+			return nil, cleanupAll, fmt.Errorf("sandbox: failed to build %s environment: %w", m.opts.Profile, err)
 		}
 	}
 
-	// 6b. Ephemeral Secret Leasing (ETX / Locksmith Integration)
 	if len(m.opts.LeasedSecrets) > 0 {
 		lsClient := secrets.NewLocksmithClient(m.opts.LocksmithSocket)
 		for _, secretName := range m.opts.LeasedSecrets {
 			if env.IsDenied(secretName, m.opts.DenyEnv) {
-				return 1, fmt.Errorf("sandbox: refusing to lease denied environment variable %q", secretName)
+				return nil, cleanupAll, fmt.Errorf("sandbox: refusing to lease denied environment variable %q", secretName)
 			}
 			resp, cleanup, leaseErr := lsClient.RequestLease(ctx, secretName, 5*time.Minute, m.opts.SessionTicket)
 			if leaseErr != nil {
-				return 1, fmt.Errorf("sandbox: failed to lease secret %q from Locksmith: %w", secretName, leaseErr)
+				return nil, cleanupAll, fmt.Errorf("sandbox: failed to lease secret %q from Locksmith: %w", secretName, leaseErr)
 			}
-			defer cleanup()
+			cleanups = append(cleanups, cleanup)
 			sanitizedEnv = append(sanitizedEnv, fmt.Sprintf("%s=%s", secretName, string(resp.SecretValue)))
 		}
 	}
 
-	// 6c. Injected Extra Environment Variables (e.g. MCP offline configuration)
 	for _, envVar := range m.opts.ExtraEnv {
 		if idx := strings.Index(envVar, "="); idx != -1 {
 			k := envVar[:idx]
@@ -340,9 +365,11 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 			sanitizedEnv = append(sanitizedEnv, envVar)
 		}
 	}
+	return sanitizedEnv, cleanupAll, nil
+}
 
-	// 7. Assemble Parameterized Command Execution via sandbox-exec (-D HOME=... -D WORKSPACE_ROOT=... -D SCRATCH_DIR=...) (AIR-01 / RFC-2026-11-27-67)
-	execArgs, err := seatbelt.SandboxExecArgsWithHome(homeDir, m.opts.WorkspaceRoot, sc.Root(), profileStr, cmdArgs)
+func (m *MacOSEngine) runMacOSSandboxExec(ctx context.Context, homeDir, scratchRoot, profileStr string, cmdArgs, sanitizedEnv []string) (int, error) {
+	execArgs, err := seatbelt.SandboxExecArgsWithHome(homeDir, m.opts.WorkspaceRoot, scratchRoot, profileStr, cmdArgs)
 	if err != nil {
 		return 1, fmt.Errorf("sandbox: invalid sandbox-exec parameters: %w", err)
 	}
@@ -356,20 +383,16 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	cmd.Stdout = m.resolveStdout()
 	cmd.Stderr = m.resolveStderr()
 
-	// 8. Non-Interactive Pipe Handling (V-14 / Phase 1: Prevent Agent Loops Hanging on Stdin)
 	detector := m.detector
 	if detector == nil {
 		detector = pty.NewDetector()
 	}
-	isInteractive := detector.IsTerminal(os.Stdin) && !m.opts.NonInteractive
-	if isInteractive {
+	if detector.IsTerminal(os.Stdin) && !m.opts.NonInteractive {
 		cmd.Stdin = m.resolveStdin()
 	} else {
-		// Provide nil/EOF if not interactive to prevent agent loops hanging
 		cmd.Stdin = nil
 	}
 
-	// 9. Signal Forwarding (register before cmd.Start to buffer startup signals)
 	attachSignals, stopSignals := prepareProcessSignalForwarder(os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stopSignals()
 
@@ -378,27 +401,16 @@ func (m *MacOSEngine) Execute(ctx context.Context, cmdArgs []string) (int, error
 	}
 	attachSignals(cmd.Process)
 
-	// 10. Wait for Termination and Forward Exit Code
-	err = cmd.Wait()
-	stopSignals()
-	exitCode := 0
-	if err != nil {
+	if err := cmd.Wait(); err != nil {
+		stopSignals()
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			return 1, err
+			return exitErr.ExitCode(), nil
 		}
+		return 1, err
 	}
-
-	// 11. Post-Execution Cache Synchronization (V-12: Zero Cold-Start Performance)
-	if exitCode == 0 {
-		if syncErr := m.cacheMgr.SyncBack(sc.CacheStagingDir(), homeDir); syncErr != nil {
-			fmt.Fprintf(m.resolveStderr(), "airlock: warning: failed to sync staging cache: %v\n", syncErr)
-		}
-	}
-
-	return exitCode, nil
+	stopSignals()
+	return 0, nil
 }
 
 func (m *MacOSEngine) resolveStdout() io.Writer {

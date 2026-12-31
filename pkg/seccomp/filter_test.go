@@ -280,3 +280,16 @@ func TestFilter_CreateFilterFile(t *testing.T) {
 		t.Errorf("First instruction code 0x%x, expected 0x%x", code, BPF_LD|BPF_W|BPF_ABS)
 	}
 }
+
+func TestCompileInstructionsRejectsJumpOffsetOverflow(t *testing.T) {
+	f := NewFilter()
+	extra := make([]uint32, 0, 260)
+	for nr := uint32(10000); nr < 10260; nr++ {
+		extra = append(extra, nr)
+	}
+	f.PruneSyscalls(extra)
+
+	if _, err := f.CompileInstructions("amd64"); err == nil {
+		t.Fatal("expected CompileInstructions to fail closed when BPF jump offset exceeds 255")
+	}
+}

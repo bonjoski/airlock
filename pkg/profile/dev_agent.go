@@ -13,7 +13,7 @@ const DevAgentProfileName = "dev-agent"
 
 // DevAgentDefaultDenyPaths enumerates sensitive host directories and credential files
 // that are strictly denied read/write access under the dev-agent profile (single source of truth from pkg/config).
-var DevAgentDefaultDenyPaths = append([]string(nil), config.DevAgentDefaultDenyPaths...)
+var DevAgentDefaultDenyPaths = config.DevAgentDefaultDenyPaths()
 
 // DevAgentDefaultSecrets lists credentials dynamically leased via Locksmith ETX for dev-agent.
 var DevAgentDefaultSecrets = []string{

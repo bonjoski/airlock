@@ -42,7 +42,7 @@ func TestPolinRider_AllProfilesDenyInfoStealerPaths(t *testing.T) {
 		for _, p := range cfg.Filesystem.DenyWrite {
 			denyWriteSet[p] = true
 		}
-		for _, required := range config.InfoStealerDefaultDenyPaths {
+		for _, required := range config.InfoStealerDefaultDenyPaths() {
 			if !denySet[required] {
 				t.Errorf("profile %q missing required InfoStealer DenyRead path %q", name, required)
 			}
@@ -52,18 +52,18 @@ func TestPolinRider_AllProfilesDenyInfoStealerPaths(t *testing.T) {
 		}
 	}
 
-	// Verify pkg/profile exported slices stay in parity with config.InfoStealerDefaultDenyPaths
+	// Verify pkg/profile exported slices stay in parity with config.InfoStealerDefaultDenyPaths()
 	for sliceName, slice := range map[string][]string{
 		"profile.DevAgentDefaultDenyPaths":       profile.DevAgentDefaultDenyPaths,
 		"profile.MCPDefaultDenyPaths":            profile.MCPDefaultDenyPaths,
 		"profile.MCPGatewayDefaultDenyPaths":     profile.MCPGatewayDefaultDenyPaths,
-		"profile.UntrustedAgentDefaultDenyPaths": profile.UntrustedAgentDefaultDenyPaths,
+		"profile.UntrustedAgentDefaultDenyPaths": profile.UntrustedAgentDefaultDenyPaths(),
 	} {
 		set := make(map[string]bool, len(slice))
 		for _, p := range slice {
 			set[p] = true
 		}
-		for _, required := range config.InfoStealerDefaultDenyPaths {
+		for _, required := range config.InfoStealerDefaultDenyPaths() {
 			if !set[required] {
 				t.Errorf("%s missing %q", sliceName, required)
 			}
@@ -88,18 +88,18 @@ func TestPolinRider_AllProfilesDenyInfoStealerPaths(t *testing.T) {
 	for _, p := range landlock.DevAgentDefaultDenyPaths {
 		llSet[p] = true
 	}
-	for _, required := range config.InfoStealerDefaultDenyPaths {
+	for _, required := range config.InfoStealerDefaultDenyPaths() {
 		if !llSet[required] {
 			t.Errorf("landlock.DevAgentDefaultDenyPaths missing %q", required)
 		}
 	}
 
 	// Verify untrusted-agent profile deny paths cover every InfoStealer path
-	uaSet := make(map[string]bool, len(profile.UntrustedAgentDefaultDenyPaths))
-	for _, p := range profile.UntrustedAgentDefaultDenyPaths {
+	uaSet := make(map[string]bool, len(profile.UntrustedAgentDefaultDenyPaths()))
+	for _, p := range profile.UntrustedAgentDefaultDenyPaths() {
 		uaSet[p] = true
 	}
-	for _, required := range config.InfoStealerDefaultDenyPaths {
+	for _, required := range config.InfoStealerDefaultDenyPaths() {
 		if !uaSet[required] {
 			t.Errorf("profile.UntrustedAgentDefaultDenyPaths missing %q", required)
 		}
