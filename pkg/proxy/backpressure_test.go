@@ -396,10 +396,10 @@ func buildSyntheticTLSClientHello(sni string) []byte {
 	body := make([]byte, 0, 43+len(ext))
 	body = append(body, 0x03, 0x03) // TLS 1.2 legacy version
 	body = append(body, make([]byte, 32)...)
-	body = append(body, 0x00)             // session_id length = 0
-	body = append(body, 0x00, 0x02)       // cipher suites length = 2
-	body = append(body, 0x13, 0x01)       // TLS_AES_128_GCM_SHA256
-	body = append(body, 0x01, 0x00)       // compression methods: null
+	body = append(body, 0x00)       // session_id length = 0
+	body = append(body, 0x00, 0x02) // cipher suites length = 2
+	body = append(body, 0x13, 0x01) // TLS_AES_128_GCM_SHA256
+	body = append(body, 0x01, 0x00) // compression methods: null
 	extLen := make([]byte, 2)
 	binary.BigEndian.PutUint16(extLen, uint16(len(ext)))
 	body = append(body, extLen...)
