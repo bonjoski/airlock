@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 
 	"github.com/bonjoski/airlock/pkg/version"
+	"github.com/bonjoski/kit/logging"
 )
 
 // Server implements an MCP (Model Context Protocol) JSON-RPC 2.0 stdio server.
@@ -21,6 +23,7 @@ type Server struct {
 	promptHandler   PromptHandler
 	outMu           sync.Mutex
 	version         string
+	logger          *slog.Logger
 }
 
 // ServerOption configures the MCP server.
@@ -54,6 +57,15 @@ func WithVersion(v string) ServerOption {
 	}
 }
 
+// WithLogger sets the structured logger (must write to stderr, never stdout).
+func WithLogger(l *slog.Logger) ServerOption {
+	return func(s *Server) {
+		if l != nil {
+			s.logger = l
+		}
+	}
+}
+
 // NewServer creates a new MCP server instance.
 func NewServer(in io.Reader, out io.Writer, opts ...ServerOption) *Server {
 	s := &Server{
@@ -63,6 +75,7 @@ func NewServer(in io.Reader, out io.Writer, opts ...ServerOption) *Server {
 		resourceHandler: NewDefaultResourceHandler(),
 		promptHandler:   NewDefaultPromptHandler(),
 		version:         version.Version,
+		logger:          logging.NewStdioMCPLogger(slog.LevelInfo),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -91,10 +104,12 @@ func (s *Server) Serve(ctx context.Context) error {
 
 		var req Request
 		if err := json.Unmarshal(line, &req); err != nil {
+			s.logger.Warn("invalid JSON-RPC payload", "error", err)
 			s.writeError(nil, CodeParseError, fmt.Sprintf("invalid JSON payload: %v", err))
 			continue
 		}
 
+		s.logger.Debug("handling JSON-RPC request", "method", req.Method)
 		s.handleRequest(ctx, &req)
 	}
 

@@ -6,12 +6,26 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
+	"os"
+	"strings"
 
 	"github.com/bonjoski/airlock/pkg/epvp"
 	"github.com/bonjoski/airlock/pkg/mcp"
 	"github.com/bonjoski/airlock/pkg/ux"
 	"github.com/bonjoski/airlock/pkg/version"
+	"github.com/bonjoski/kit/logging"
 )
+
+const mcpUsageText = `Airlock MCP — Model Context Protocol Stdio Server & Offline Server Wrapper
+
+Usage:
+  airlock mcp [--log-format json|text] [--log-level debug|info|warn|error]
+  airlock mcp wrap [--lockfile <path>] [--cache-dir <dir>] [--allow-network <host:port>] [--workspace <path>] -- <command> [args...]
+
+Subcommands:
+  (default)  Start the Airlock stdio MCP server exposing airlock_exec and airlock_vet
+  wrap       Confine an external stdio MCP server inside an offline kernel sandbox`
 
 func runMCPWithContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
@@ -19,29 +33,83 @@ func runMCPWithContext(ctx context.Context, args []string, stdin io.Reader, stdo
 		case "wrap":
 			return runMCPWrap(ctx, args[1:], stdin, stdout, stderr)
 		case "help", "-h", "--help":
-			_, _ = fmt.Fprintln(stdout, `Airlock MCP — Model Context Protocol Stdio Server & Offline Server Wrapper
-
-Usage:
-  airlock mcp
-  airlock mcp wrap [--lockfile <path>] [--cache-dir <dir>] [--allow-network <host:port>] [--workspace <path>] -- <command> [args...]
-
-Subcommands:
-  (default)  Start the Airlock stdio MCP server exposing airlock_exec and airlock_vet
-  wrap       Confine an external stdio MCP server inside an offline kernel sandbox`)
+			_, _ = fmt.Fprintln(stdout, mcpUsageText)
 			return ux.ExitSuccess
-		default:
-			ffe := ux.FormatUnknownFlagError("airlock mcp", fmt.Sprintf("unknown argument %q", args[0]), "airlock mcp --help")
-			_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
-			return ux.ExitUsage
 		}
 	}
 
-	server := mcp.NewServer(stdin, stdout, mcp.WithVersion(version.Version))
+	fs := flag.NewFlagSet("airlock mcp", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	logFormat := fs.String("log-format", "json", "Structured log format on stderr (json|text)")
+	logLevel := fs.String("log-level", "info", "Structured log level on stderr (debug|info|warn|error)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			_, _ = fmt.Fprintln(stdout, mcpUsageText)
+			return ux.ExitSuccess
+		}
+		ffe := ux.FormatUnknownFlagError("airlock mcp", err.Error(), "airlock mcp --help")
+		_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+		return ux.ExitUsage
+	}
+	if fs.NArg() > 0 {
+		ffe := ux.FormatUnknownFlagError("airlock mcp", fmt.Sprintf("unknown argument %q", fs.Arg(0)), "airlock mcp --help")
+		_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+		return ux.ExitUsage
+	}
+
+	logger, err := ConfigureMCPLogger(*logFormat, *logLevel, stderr)
+	if err != nil {
+		ffe := ux.FormatUnknownFlagError("airlock mcp", err.Error(), "airlock mcp --help")
+		_ = ffe.Render(stderr, argsWantJSON(args), argsWantWhy(args))
+		return ux.ExitUsage
+	}
+	slog.SetDefault(logger)
+
+	server := mcp.NewServer(stdin, stdout, mcp.WithVersion(version.Version), mcp.WithLogger(logger))
 	if err := server.Serve(ctx); err != nil {
-		_, _ = fmt.Fprintf(stderr, "airlock mcp: server error: %v\n", err)
+		logger.Error("airlock mcp server error", "error", err)
 		return ux.ExitError
 	}
 	return ux.ExitSuccess
+}
+
+// ConfigureMCPLogger validates --log-format and --log-level and returns a stderr-bound logger.
+func ConfigureMCPLogger(format, level string, w io.Writer) (*slog.Logger, error) {
+	if w == os.Stdout {
+		return nil, fmt.Errorf("stdio MCP logger must not write to stdout")
+	}
+	fmtNorm := strings.ToLower(strings.TrimSpace(format))
+	switch fmtNorm {
+	case "json", "text":
+	default:
+		return nil, fmt.Errorf("invalid --log-format %q (must be json or text)", format)
+	}
+
+	var lvl slog.Level
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "info":
+		lvl = slog.LevelInfo
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		return nil, fmt.Errorf("invalid --log-level %q (must be debug, info, warn, or error)", level)
+	}
+
+	if fmtNorm == "json" && (w == nil || w == os.Stderr) {
+		return logging.NewStdioMCPLogger(lvl), nil
+	}
+	if w == nil {
+		w = os.Stderr
+	}
+	return logging.NewLogger(logging.Config{
+		Format: fmtNorm,
+		Level:  lvl,
+		Writer: w,
+	}), nil
 }
 
 func runMCPWrap(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {

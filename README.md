@@ -297,7 +297,7 @@ Available `airlock explain` topics: `sandbox`, `shims`, `seatbelt`, `landlock`, 
 
 ## 🤖 AI Assistant & IDE Integration (Model Context Protocol)
 
-Airlock includes a dedicated, high-performance **Model Context Protocol (MCP)** server (`airlock-mcp` or `airlock mcp`) providing autonomous AI coding agents with zero-trust execution, pre-execution threat vetting, and security policy introspection.
+Airlock includes a dedicated, high-performance **Model Context Protocol (MCP)** server (`airlock-mcp` or `airlock mcp`) providing autonomous AI coding agents with zero-trust execution, pre-execution threat vetting, and security policy introspection. Both `airlock-mcp` and `airlock mcp` accept `--log-format=json|text` (default `json`) and `--log-level=debug|info|warn|error` (default `info`) for structured logging strictly on `stderr`.
 
 ### 1. Claude Desktop Setup
 Add the following to `~/Library/Application Support/Claude/claude_desktop_config.json` (macOS) or `~/.config/Claude/claude_desktop_config.json` (Linux):

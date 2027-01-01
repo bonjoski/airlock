@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/bonjoski/airlock/pkg/scratch"
+	"github.com/bonjoski/kit/redact"
 )
 
 // CanaryMatcher performs O(n) lock-free matching against session canary tokens
@@ -27,7 +28,7 @@ type CanaryMatchDetail struct {
 }
 
 type canaryPattern struct {
-	needle      []byte
+	needle      redact.Secret[[]byte]
 	canaryID    string
 	kind        string
 	sessionID   string
@@ -56,7 +57,7 @@ func NewSessionCanaryMatcher(canaries []scratch.CanaryDescriptor) *SessionCanary
 		}
 		seen[needle] = true
 		patterns = append(patterns, canaryPattern{
-			needle:      []byte(needle),
+			needle:      redact.NewSecret([]byte(needle)),
 			canaryID:    desc.CanaryID,
 			kind:        string(desc.Kind),
 			sessionID:   desc.SessionID,
@@ -124,7 +125,7 @@ func (m *SessionCanaryMatcher) MatchDetail(payload []byte) (CanaryMatchDetail, b
 	}
 
 	for _, pat := range m.patterns {
-		if bytes.Contains(payload, pat.needle) {
+		if bytes.Contains(payload, pat.needle.Reveal()) {
 			return CanaryMatchDetail{
 				CanaryID:    pat.canaryID,
 				Kind:        pat.kind,
@@ -139,7 +140,7 @@ func (m *SessionCanaryMatcher) MatchDetail(payload []byte) (CanaryMatchDetail, b
 	lowerPayload := bytes.ToLower(payload)
 	for _, pat := range m.patterns {
 		if pat.encoding == "raw_lower" || pat.encoding == "hex" || pat.encoding == "base64_lower" {
-			if bytes.Contains(lowerPayload, pat.needle) {
+			if bytes.Contains(lowerPayload, pat.needle.Reveal()) {
 				return CanaryMatchDetail{
 					CanaryID:    pat.canaryID,
 					Kind:        pat.kind,
