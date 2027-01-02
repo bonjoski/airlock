@@ -17,6 +17,7 @@ func TestSignalHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_SIGNAL_HELPER") != "1" {
 		return
 	}
+	// Real OS subprocess lifetime for signal-forwarding test.
 	time.Sleep(10 * time.Millisecond)
 	os.Exit(0)
 }

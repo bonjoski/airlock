@@ -351,8 +351,30 @@ func TestQuery_LiveTailing(t *testing.T) {
 		tailDone <- engine.Tail(ctx, 5, true, w)
 	}()
 
+	// Wait until Tail emits the initial entry so we know it is actively tailing.
+	initSeen := false
+	initDeadline := time.Now().Add(2 * time.Second)
+	pollTicker := time.NewTicker(10 * time.Millisecond)
+	defer pollTicker.Stop()
+	for time.Now().Before(initDeadline) {
+		mu.Lock()
+		cur := outBuf.String()
+		mu.Unlock()
+		if strings.Contains(cur, "initial") {
+			initSeen = true
+			break
+		}
+		<-pollTicker.C
+	}
+	if !initSeen {
+		cancel()
+		tailErr := <-tailDone
+		_ = logger.Close()
+		_ = f.Close()
+		t.Fatalf("timed out waiting for Tail to emit initial record (tail err: %v)", tailErr)
+	}
+
 	// Write new entries while tailing is active
-	time.Sleep(50 * time.Millisecond)
 	_ = logger.LogNetwork(NetworkRecord{Host: "new-site.com", Port: 80, Action: "ALLOW"})
 	_ = logger.LogSecurity(SecurityRecord{Category: "sandbox_escape", Details: "blocked ptrace call"})
 
@@ -366,7 +388,7 @@ func TestQuery_LiveTailing(t *testing.T) {
 			cancel()
 			break
 		}
-		time.Sleep(20 * time.Millisecond)
+		<-pollTicker.C
 	}
 
 	err = <-tailDone

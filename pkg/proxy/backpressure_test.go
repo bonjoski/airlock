@@ -52,6 +52,8 @@ func TestEgressProxy_OverloadRejectionBurst(t *testing.T) {
 
 	probeReq := []byte("GET http://blocked.example/ HTTP/1.1\r\nHost: blocked.example\r\nConnection: close\r\n\r\n")
 	deadline := time.Now().Add(time.Second)
+	satTicker := time.NewTicker(10 * time.Millisecond)
+	defer satTicker.Stop()
 	for {
 		c, err := net.DialTimeout("tcp", addr, time.Second)
 		if err != nil {
@@ -67,7 +69,7 @@ func TestEgressProxy_OverloadRejectionBurst(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("proxy did not saturate at maxConns=%d", maxConns)
 		}
-		time.Sleep(10 * time.Millisecond)
+		<-satTicker.C
 	}
 	before := p.RejectedConns()
 
@@ -112,6 +114,8 @@ func TestEgressProxy_OverloadRejectionBurst(t *testing.T) {
 	held = nil
 
 	recoverDeadline := time.Now().Add(time.Second)
+	recTicker := time.NewTicker(10 * time.Millisecond)
+	defer recTicker.Stop()
 	for {
 		c, err := net.DialTimeout("tcp", addr, time.Second)
 		if err != nil {
@@ -127,7 +131,7 @@ func TestEgressProxy_OverloadRejectionBurst(t *testing.T) {
 		if time.Now().After(recoverDeadline) {
 			t.Fatalf("proxy did not recover after releasing slots: line=%q err=%v", line, rErr)
 		}
-		time.Sleep(10 * time.Millisecond)
+		<-recTicker.C
 	}
 }
 
@@ -166,6 +170,7 @@ func TestEgressProxy_IdleClientAndTunnelDeadlinesExpire(t *testing.T) {
 	}
 	upPort := upTCP.Port
 	upDone := make(chan struct{})
+	stopUp := make(chan struct{})
 	go func() {
 		defer close(upDone)
 		c, aErr := upstream.Accept()
@@ -177,7 +182,10 @@ func TestEgressProxy_IdleClientAndTunnelDeadlinesExpire(t *testing.T) {
 		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
 		_, _ = c.Read(buf)
 		// Stay silent so the proxy tunnel hits TunnelIdleTimeout.
-		time.Sleep(2 * time.Second)
+		select {
+		case <-stopUp:
+		case <-time.After(2 * time.Second):
+		}
 	}()
 
 	tp, err := NewWithOptions(Options{
@@ -222,6 +230,7 @@ func TestEgressProxy_IdleClientAndTunnelDeadlinesExpire(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 900*time.Millisecond {
 		t.Fatalf("CONNECT tunnel took too long to expire (%v); deadline may have been cleared", elapsed)
 	}
+	close(stopUp)
 	_ = upstream.Close()
 	<-upDone
 
@@ -237,6 +246,7 @@ func TestEgressProxy_IdleClientAndTunnelDeadlinesExpire(t *testing.T) {
 	}
 	silentPort := silentTCP.Port
 	silentDone := make(chan struct{})
+	stopSilent := make(chan struct{})
 	go func() {
 		defer close(silentDone)
 		c, aErr := silentUp.Accept()
@@ -244,7 +254,10 @@ func TestEgressProxy_IdleClientAndTunnelDeadlinesExpire(t *testing.T) {
 			return
 		}
 		defer func() { _ = c.Close() }()
-		time.Sleep(time.Second)
+		select {
+		case <-stopSilent:
+		case <-time.After(time.Second):
+		}
 	}()
 
 	sp, err := NewWithOptions(Options{
@@ -286,6 +299,7 @@ func TestEgressProxy_IdleClientAndTunnelDeadlinesExpire(t *testing.T) {
 	if elapsed := time.Since(peekStart); elapsed > 450*time.Millisecond {
 		t.Fatalf("silent post-CONNECT peekTLSClientHelloSNI took %v; expected ReadTimeout ~150ms", elapsed)
 	}
+	close(stopSilent)
 	_ = silentUp.Close()
 	<-silentDone
 }
@@ -319,8 +333,10 @@ func TestEgressProxy_UnidirectionalStreamSurvivesIdleTimeout(t *testing.T) {
 		if _, rErr := c.Read(hello); rErr != nil {
 			return
 		}
+		chunkTicker := time.NewTicker(chunkDelay)
+		defer chunkTicker.Stop()
 		for i := 0; i < chunks; i++ {
-			time.Sleep(chunkDelay)
+			<-chunkTicker.C
 			_ = c.SetWriteDeadline(time.Now().Add(time.Second))
 			if _, wErr := fmt.Fprintf(c, "chunk-%d\n", i); wErr != nil {
 				return
@@ -677,7 +693,7 @@ func TestEgressProxy_CloseUnblocksIdleClientPromptly(t *testing.T) {
 	}
 	defer func() { _ = conn.Close() }()
 
-	// Allow accept loop to hand the connection to handleConnection.
+	// Allow real OS TCP accept loop to hand the connection to handleConnection before Close().
 	time.Sleep(30 * time.Millisecond)
 
 	start := time.Now()
