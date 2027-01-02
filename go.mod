@@ -3,7 +3,7 @@ module github.com/bonjoski/airlock
 go 1.27.5
 
 require (
-	github.com/bonjoski/kit v0.1.3
+	github.com/bonjoski/kit v0.1.5
 	go.uber.org/goleak v1.3.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0

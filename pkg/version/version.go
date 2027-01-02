@@ -4,7 +4,7 @@ package version
 
 var (
 	// Version is the current semantic version of Airlock.
-	Version = "0.14.0"
+	Version = "0.15.0"
 
 	// Commit is the git commit SHA injected at build time via -ldflags.
 	Commit = "unknown"
